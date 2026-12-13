@@ -122,6 +122,12 @@
                <dd>{% if run.redirected %}Yes{% if run.final_domain %} → <span class="up-mono" style="font-size: 12px">{{ run.final_domain }}</span>{% endif %}{% else %}No{% endif %}</dd>
             </div>
             <div class="up-fact">
+               <dt>Page available</dt>
+               <dd>{% if run.availability.available is sameas false %}<span class="up-note-bad">No</span>
+                  <span style="display: block; font-size: 12px; color: var(--up-muted)">{{ run.availability.reason }}</span>
+                  {% else %}Yes{% if run.availability.http_status %} <span style="font-size: 12px; color: var(--up-muted)">(HTTP {{ run.availability.http_status }})</span>{% endif %}{% endif %}</dd>
+            </div>
+            <div class="up-fact">
                <dt>Page title</dt>
                <dd class="up-clamp-2" title="{{ run.page_title }}">{{ run.page_title or '—' }}</dd>
             </div>
@@ -175,4 +181,5 @@
 {% block tail_js %}
 {{ super() }}
 <script src="/static/report.js"></script>
+<script src="/static/vnc.js"></script>
 {% endblock %}

@@ -7,7 +7,7 @@ from sys import stdout
 from datetime import datetime
 from contextlib import contextmanager
 from shared.settings import defaultdb
-from shared.mongodbconn import CLIENT, add_item, update_task, update_task_by_uuid
+from shared.mongodbconn import CLIENT, add_item, update_task, update_task_many, update_task_by_uuid, forget_task_owner
 from pymongo import ReturnDocument
 from uuid import uuid4
 
@@ -45,6 +45,7 @@ def cancel_task_logger(task, status='completed', error=None):
     CLIENT[defaultdb['dbname']][defaultdb['taskdblogscoll']].update_one(
         {'task': task, 'status': 'running'},
         {'$set': {'end': datetime.utcnow(), 'status': status, 'error': error}})
+    forget_task_owner(task)
 
 
 def log_string(_str, color=None, task=None):
@@ -59,4 +60,18 @@ def log_string(_str, color=None, task=None):
     else:
         update_task(defaultdb["dbname"], defaultdb["taskdblogscoll"], task, "{} > {}".format(ctime, _str))
     print("{} {}".format(_str, task))
+    stdout.flush()
+
+
+def log_lines(lines, task):
+    '''
+    many lines of one task (e.g. a sandbox's output) in a single database round trip
+    '''
+    ctime = datetime.utcnow()
+    lines = [line for line in lines if line and not line.isspace()]
+    if not lines:
+        return
+    update_task_many(defaultdb["dbname"], defaultdb["taskdblogscoll"], task,
+                     ["{} > {}".format(ctime, line) for line in lines])
+    print("\n".join("{} {}".format(line, task) for line in lines))
     stdout.flush()

@@ -12,13 +12,11 @@ def web():
     patch.setenv('project_env', 'docker')
     patch.setenv('URL_SANDBOX_SESSION_SECRET', __import__('secrets').token_urlsafe(64))
     import pymongo
-    import mongoengine.connection
     from celery.app.control import Control
     from shared.settings import json_settings
     client = mongomock.MongoClient()
     mongomock.gridfs.enable_gridfs_integration()
     patch.setattr(pymongo, 'MongoClient', lambda *a, **kw: client)
-    patch.setattr(mongoengine.connection, 'MongoClient', lambda *a, **kw: client)
     patch.setattr(Control, 'purge', lambda *a, **kw: 0)
     patch.setitem(json_settings['docker'], 'web_mongo', [{
         'ALIAS': 'default', 'DB': 'urlsandbox', 'HOST': 'mongodb://localhost/urlsandbox'}])

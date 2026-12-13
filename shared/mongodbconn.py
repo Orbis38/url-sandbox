@@ -28,21 +28,58 @@ def ensure_indexes():
     db[defaultdb['loglinescoll']].create_index([('owner_id', 1), ('_id', 1)])
     db[defaultdb['loglinescoll']].create_index([('task', 1), ('owner_id', 1), ('_id', 1)])
     db['login_attempts'].create_index('expires_at', expireAfterSeconds=0)
+    try:
+        # formerly created by MongoEngine (unique=True on User.login)
+        db[defaultdb['userscoll']].create_index('login', unique=True)
+    except Exception as error:
+        print(f'[indexes] users.login unique index not created: {error}', flush=True)
+
+
+# task -> owner_id, so that only a task's first log line costs the extra round trip that
+# marks it has_logs; later lines are a single insert. Bounded, oldest entries dropped first.
+_TASK_OWNERS = {}
+_TASK_OWNERS_MAX = 1024
+
+
+def _task_owner(db, collection_name, task):
+    owner_id = _TASK_OWNERS.get(task)
+    if owner_id:
+        return owner_id
+    owner = db[collection_name].find_one_and_update(
+        {'task': task}, {'$set': {'has_logs': True}},
+        projection={'owner_id': 1}, upsert=True)
+    owner_id = owner.get('owner_id') if owner else None
+    if owner_id:
+        if len(_TASK_OWNERS) >= _TASK_OWNERS_MAX:
+            _TASK_OWNERS.pop(next(iter(_TASK_OWNERS)))
+        _TASK_OWNERS[task] = owner_id
+    return owner_id
+
+
+def forget_task_owner(task):
+    _TASK_OWNERS.pop(task, None)
 
 
 def update_task(database_name, collection_name, task, log):
     '''
-    simple item update
+    append one log line to a task
     '''
+    update_task_many(database_name, collection_name, task, [log])
+
+
+def update_task_many(database_name, collection_name, task, logs):
+    '''
+    append several log lines to a task in one round trip
+    '''
+    if not logs:
+        return
     db = CLIENT[database_name]
-    owner = db[collection_name].find_one_and_update(
-        {'task': task}, {'$set': {'has_logs': True}},
-        projection={'owner_id': 1}, upsert=True)
-    if owner and owner.get('owner_id'):
-        db[defaultdb['loglinescoll']].insert_one({
-            'task': task, 'owner_id': owner['owner_id'],
-            'message': log, 'time': datetime.utcnow(),
-        })
+    owner_id = _task_owner(db, collection_name, task)
+    if owner_id:
+        now = datetime.utcnow()
+        db[defaultdb['loglinescoll']].insert_many([
+            {'task': task, 'owner_id': owner_id, 'message': log, 'time': now} for log in logs],
+            ordered=True)
 
 
 def update_task_by_uuid(database_name, collection_name, task, _set):

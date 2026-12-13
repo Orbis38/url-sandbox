@@ -165,17 +165,20 @@ def test_owner_can_read_reports_and_vnc_ticket(env, monkeypatch):
     box = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)  # a live session answers its control socket
     box.bind(str(task_dir / 'control.sock'))
     box.listen(4)
-    (task_dir / 'vnc_session.json').write_text(json.dumps({'status': 'active', 'vnc_token': 'secret-ticket', 'vnc_port': 6081}))
+    (task_dir / 'vnc_session.json').write_text(json.dumps({'status': 'active', 'vnc_token': TICKET, 'vnc_port': 6081}))
     (task_dir / 'session.mp4').write_bytes(b'VIDEO')
     client = logged_in(web, alice)
     assert b'PRIVATE_REPORT' in client.get('/report/' + task).data
     assert client.get('/api/v1/tasks/' + task + '/screenshot').data == b'PNG_BYTES'
     assert client.get('/api/v1/tasks/' + task + '/video').data == b'VIDEO'
-    assert client.get('/live_interact/' + task + '/status').json['vnc_token'] == 'secret-ticket'
+    assert client.get('/live_interact/' + task + '/status').json['vnc_token'] == TICKET
     assert logged_in(web, bob).get('/live_interact/' + task + '/status').status_code == 404
     box.close()
     # the box is gone but its files remain: the ticket is no longer handed out
     assert client.get('/live_interact/' + task + '/status').json['active'] is False
+
+
+TICKET = 'Xq3k9_secret-ticket_9f8e7d6c5b4a'  # the shape of the box's token_urlsafe(32)
 
 
 def test_worker_logger_does_not_duplicate_or_replace_owner(env):

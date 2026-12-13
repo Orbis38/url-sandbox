@@ -1,6 +1,6 @@
 importlib-metadata>=4.13.0
 redis
-pymongo==3.12.3
+pymongo==4.20.3
 termcolor
 psutil
 celery

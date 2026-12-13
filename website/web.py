@@ -4,6 +4,7 @@
 '''
 
 import re
+import secrets
 from os import environ, path
 from uuid import UUID, uuid4
 from datetime import timedelta, datetime
@@ -11,7 +12,6 @@ from json import dumps, loads
 from urllib.parse import urlsplit
 from bson.objectid import ObjectId
 from flask import Flask, flash, g, jsonify, redirect, request, session, url_for, send_file, Response
-from flask_mongoengine import MongoEngine
 from wtforms.widgets import ListWidget, CheckboxInput
 from wtforms import form, fields, validators, SelectMultipleField
 from flask_admin import AdminIndexView, Admin, expose, BaseView
@@ -19,23 +19,24 @@ from flask_admin.menu import MenuLink
 from flask_admin.babel import gettext
 from flask_login import LoginManager, current_user, login_user, logout_user
 from flask_bcrypt import Bcrypt
-from flaskext.markdown import Markdown
 from flask_wtf.csrf import CSRFProtect
 from pymongo import ASCENDING
+from pymongo.errors import DuplicateKeyError
 from redis import Redis
 from celery import Celery
 from bs4 import BeautifulSoup
 from validator_collection import validators as url_validators
 from werkzeug.exceptions import HTTPException, default_exceptions
-from shared.settings import defaultdb, json_settings, meta_users_settings
+from shared.settings import defaultdb, json_settings
 from shared.logger import ignore_exception
 from shared.mongodbconn import CLIENT, get_it_fs, ensure_indexes, put_artifact, get_artifact, open_artifact, get_task_logs
 from shared.artifacts import ARTIFACT_NAMES, table_field, preview_jpeg
-from shared.retention import cleanup_expired_analyses
 from shared.apikeys import create_api_key, authenticate_api_key, revoke_api_key
 from shared.security import load_session_secret, login_attempt, validate_timeouts
 from shared.lifecycle import task_status, TERMINAL
-from shared.reachability import explain as explain_reachability
+from shared.reachability import explain as explain_reachability, with_availability
+from shared.safefs import read_task_json, is_task_socket, task_file_size, open_task_file
+from shared import vncports
 
 SWITCHES = [
     ('use_proxy', 'use Tor'),
@@ -49,7 +50,9 @@ SWITCHES = [
 ]
 
 SWITCHES_MAPPED = {
-    'Chrome': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    # the sandbox's own browser (Chromium on Linux) without any override: the most coherent
+    # identity. The sandbox replaces the versions below with the real engine version.
+    'Chrome': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     'Chrome (Windows)': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     'Chrome (macOS)': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     'Chrome (Linux)': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -63,9 +66,9 @@ SWITCHES_MAPPED = {
 }
 
 USERAGENTS = [
-    ('Chrome', 'Google Chrome (Windows 10/11 - Default)'),
+    ('Chrome', 'Chrome on Linux (the sandbox itself, most coherent - Default)'),
+    ('Chrome (Windows)', 'Google Chrome (Windows 10/11)'),
     ('Chrome (macOS)', 'Google Chrome (macOS)'),
-    ('Chrome (Linux)', 'Google Chrome (Linux)'),
     ('Edge', 'Microsoft Edge (Windows 10/11)'),
     ('Firefox', 'Mozilla Firefox (Windows)'),
     ('Safari (macOS)', 'Apple Safari (macOS)'),
@@ -78,7 +81,6 @@ USERAGENTS = [
 APP = Flask(__name__)
 APP.secret_key = load_session_secret()
 APP.config['MAX_CONTENT_LENGTH'] = 1024 * 1024
-APP.config['MONGODB_SETTINGS'] = json_settings[environ["project_env"]]["web_mongo"]
 APP.config['SESSION_COOKIE_SAMESITE'] = "Lax"
 ANALYZER_TIMEOUT = json_settings[environ["project_env"]]["analyzer_timeout"]
 URL_TIMEOUT = json_settings[environ["project_env"]]["url_timeout"]
@@ -87,20 +89,17 @@ CELERY = Celery(json_settings[environ["project_env"]]["celery_settings"]["name"]
                 broker=json_settings[environ["project_env"]]["celery_settings"]["celery_broker_url"],
                 backend=json_settings[environ["project_env"]]["celery_settings"]["celery_result_backend"])
 
-MONGO_DB = MongoEngine()
-MONGO_DB.init_app(APP)
 ensure_indexes()
 BCRYPT = Bcrypt(APP)
+DUMMY_PASSWORD_HASH = BCRYPT.generate_password_hash(secrets.token_urlsafe(16)).decode('utf-8')
 LOGIN_MANAGER = LoginManager()
-LOGIN_MANAGER.setup_app(APP)
+LOGIN_MANAGER.init_app(APP)
 CSRF = CSRFProtect()
 CSRF.init_app(APP)
-Markdown(APP)
 
-try:
-    cleanup_expired_analyses(days=json_settings[environ["project_env"]].get("retention_days", 60), project_env=environ["project_env"])
-except Exception as _ce:
-    print(f"Web startup retention check: {_ce}", flush=True)
+# Retention runs in the maintenance service (hourly) and at worker startup. Not here: the
+# website mounts the sandbox output read-only and runs several processes, so it would delete
+# database records whose folders it cannot remove, once per process.
 
 APP.jinja_env.add_extension('jinja2.ext.loopcontrols')
 
@@ -113,46 +112,88 @@ def load_user(user_id):
     return User.objects(id=user_id).first()
 
 
-class User(MONGO_DB.Document):
+def users_collection():
+    return CLIENT[defaultdb['dbname']][defaultdb['userscoll']]
+
+
+class UserQuery:
     '''
-    this class has all users
+    the part of the former MongoEngine query API this application uses
     '''
-    login = MONGO_DB.StringField(max_length=80, unique=True)
-    password = MONGO_DB.StringField(max_length=64)
-    meta = meta_users_settings
+    def __init__(self, filters):
+        self.filters = {}
+        for key, value in filters.items():
+            if key == 'id':
+                try:
+                    value = value if isinstance(value, ObjectId) else ObjectId(str(value))
+                except Exception:
+                    value = None  # an invalid id matches nothing
+                key = '_id'
+            self.filters[key] = value
+
+    def first(self):
+        if None in self.filters.values():
+            return None
+        found = users_collection().find_one(self.filters)
+        return User.from_document(found) if found else None
+
+    def __bool__(self):
+        return self.first() is not None
+
+
+class User:
+    '''
+    an account, stored in the users collection as {_id, login, password (bcrypt)} (the
+    layout the former MongoEngine model used, so existing accounts are unchanged)
+    '''
+    def __init__(self, login=None, password=None, id=None):
+        self.login = login
+        self.password = password
+        self.id = id
+
+    @classmethod
+    def from_document(cls, document):
+        return cls(login=document.get('login'), password=document.get('password'), id=document['_id'])
+
+    @classmethod
+    def objects(cls, **filters):
+        return UserQuery(filters)
+
+    def __getitem__(self, key):
+        return getattr(self, key)
+
+    def __setitem__(self, key, value):
+        setattr(self, key, value)
+
+    def delete(self):
+        if self.id is not None:
+            users_collection().delete_one({'_id': self.id})
+
+    def save(self):
+        fields = {'login': self.login, 'password': self.password}
+        if self.id is None:
+            self.id = users_collection().insert_one(fields).inserted_id
+        else:
+            users_collection().update_one({'_id': self.id}, {'$set': fields})
+        return self
 
     @property
     def is_authenticated(self):
-        '''
-        is the user authenticated or not
-        '''
         return True
 
     @property
     def is_active(self):
-        '''
-        is the user active or not
-        '''
         return True
 
     @property
     def is_anonymous(self):
-        '''
-        is the user anonymous (this function not used)
-        '''
         return False
 
     def get_id(self):
-        '''
-        get user id from the database
-        '''
         return str(self.id)
 
-    def __unicode__(self):
-        '''
-        unicode
-        '''
-        return self.login
+    def __str__(self):
+        return self.login or ''
 
 
 class LoginForm(form.Form):
@@ -169,9 +210,10 @@ class LoginForm(form.Form):
         if not self.password.data:
             raise validators.ValidationError('Password required')
         user = self.get_user()  # fix AttributeError: 'NoneType' object has no attribute 'password'
-        if user is not None:
-            if not BCRYPT.check_password_hash(user.password, self.password.data):
-                raise validators.ValidationError('Invalid password')
+        # bcrypt runs whether or not the account exists, so response time does not reveal it
+        stored = user.password if user is not None else DUMMY_PASSWORD_HASH
+        if not BCRYPT.check_password_hash(stored, self.password.data) or user is None:
+            raise validators.ValidationError('Invalid username or password')
 
     def get_user(self):
         '''
@@ -184,7 +226,7 @@ class RegistrationForm(form.Form):
     '''
     register form (username and password)
     '''
-    login = fields.StringField(render_kw={"placeholder": "Username"})
+    login = fields.StringField(validators=[validators.Length(max=80)], render_kw={"placeholder": "Username"})
     password = fields.PasswordField(render_kw={"placeholder": "Password"})
 
     def validate_login(self, field):
@@ -193,6 +235,21 @@ class RegistrationForm(form.Form):
         '''
         if User.objects(login=self.login.data):
             raise validators.ValidationError('Duplicate username')
+
+
+def safe_next(target):
+    '''
+    only a path on this site: no scheme, no host, no protocol-relative or backslash tricks
+    '''
+    if not target or not isinstance(target, str):
+        return None
+    target = target.strip()
+    if any(ord(c) < 32 for c in target) or '\\' in target:
+        return None
+    parts = urlsplit(target)
+    if parts.scheme or parts.netloc or not target.startswith('/') or target.startswith('//'):
+        return None
+    return target
 
 
 class CustomAdminIndexView(AdminIndexView):
@@ -240,7 +297,7 @@ class CustomAdminIndexView(AdminIndexView):
 
         if current_user.is_authenticated:
             session["navs"] = []
-            return redirect(request.args.get('next') or url_for('.index'))
+            return redirect(safe_next(request.args.get('next')) or url_for('.index'))
 
         self._template_args['form'] = temp_form
         self._template_args['active'] = "Login"
@@ -259,7 +316,11 @@ class CustomAdminIndexView(AdminIndexView):
             temp_form.populate_obj(user)
             if len(user["password"]) > 0 and len(user["login"]) > 0:
                 user["password"] = BCRYPT.generate_password_hash(user["password"]).decode('utf-8')
-                user.save()
+                try:
+                    user.save()
+                except DuplicateKeyError:
+                    flash('Duplicate username', 'error')
+                    return redirect(url_for('.register_view'))
                 login_user(user)
                 session["navs"] = []
                 return redirect(url_for('.index'))
@@ -368,7 +429,6 @@ class CustomViewBufferForm(BaseView):
                         result.update({item: True})
                     result["buffer"] = target
                     result["scheme_fallback"] = scheme_fallback
-                    result["proxy"] = 'socks5://proxy:9050' if result.get('use_proxy') else ''
                     result["task"] = task
                     result["owner_id"] = str(current_user.get_id())
                     result["analyzer_timeout"] = temp_form.analyzertimeout.data
@@ -376,6 +436,11 @@ class CustomViewBufferForm(BaseView):
                     result["interactive_timeout"] = temp_form.interactivetimeout.data
                     result["useragent"] = temp_form.useragents.data
                     result["useragent_mapped"] = SWITCHES_MAPPED[temp_form.useragents.data]
+                    refused = admission_refusal(result["owner_id"])
+                    if refused:
+                        flash(refused, 'error')
+                        return self.render('upload.html', header='New Analysis', form=temp_form, switches_details='',
+                                           recent=get_queue_tasks(limit=3)), 429
                     enqueue_owned_task(result)
                     if request.form.get('submitandwait') == 'Analyze & Wait':
                         # open the task's report page; it waits and reloads when the task ends
@@ -492,28 +557,55 @@ def socket_listening(socket_path):
         probe.close()
 
 
+def task_output_dir(task_id):
+    return path.join(json_settings[environ["project_env"]]["output_folder"], task_id)
+
+
 def read_vnc_session(task_id):
     '''
     live-session files the box writes into the task's output folder: saved metadata and
-    whether its control socket still answers
+    whether its control socket still answers. The box runs hostile pages, so these files are
+    read without following links (shared/safefs.py) and their content is validated.
     '''
-    import json
-    output_dir = path.join(json_settings[environ["project_env"]]["output_folder"], task_id)
-    saved = {}
-    with ignore_exception(Exception):
-        with open(path.join(output_dir, "vnc_session.json")) as handle:
-            saved = json.load(handle)
-    socket_file = path.join(output_dir, "control.sock")
-    socket_alive = path.exists(socket_file) and saved.get("status") != "ended" and socket_listening(socket_file)
+    output_dir = task_output_dir(task_id)
+    saved = read_task_json(output_dir, "vnc_session.json", max_size=16 * 1024, default={})
+    if not isinstance(saved, dict):
+        saved = {}
+    if saved:
+        port = saved.get("vnc_port")
+        saved["vnc_port"] = port if isinstance(port, int) and port in vncports.PORT_RANGE else None
+        token = saved.get("vnc_token")
+        saved["vnc_token"] = token if isinstance(token, str) and re.fullmatch(r'[A-Za-z0-9_-]{20,128}', token) else None
+    socket_alive = (saved.get("status") != "ended" and is_task_socket(output_dir, "control.sock")
+                    and socket_listening(path.join(output_dir, "control.sock")))
     return saved, socket_alive, socket_alive, output_dir
 
 
-def vnc_state(task_id, interactive, status):
+def session_video_size(output_dir):
+    '''
+    size of a recorded session video worth offering, else 0
+    '''
+    size = task_file_size(output_dir, "session.mp4")
+    return size if size and size > 1000 else 0
+
+
+def session_horizon():
+    '''
+    no live session can outlive this: queue wait aside, the initial analysis (bounded by the
+    worker time limit) plus the absolute session lifetime, with a margin
+    '''
+    config = json_settings[environ["project_env"]]
+    return timedelta(seconds=config["worker"]["task_time_limit"] + config.get("interactive_max_lifetime", 1800) + 300)
+
+
+def vnc_state(task_id, interactive, status, started_at=None):
     '''
     none (not requested), starting (requested, session not up yet), active, inactive (ended)
     '''
     if not interactive:
         return 'none'
+    if status not in ('queued', 'running') and started_at and datetime.utcnow() - started_at > session_horizon():
+        return 'inactive'  # far too old to be live: no file read, no socket probe
     saved, socket_alive, active, _ = read_vnc_session(task_id)
     if active:
         return 'active'
@@ -534,7 +626,8 @@ def get_queue_tasks(limit=100):
     with ignore_exception(Exception):
         cursor = CLIENT[defaultdb["dbname"]][defaultdb["taskdblogscoll"]].find(
             {"owner_id": owner_id}, {'task': 1, 'buffer': 1, 'domain': 1, 'type': 1, 'interactive': 1,
-                                     'start': 1, 'end': 1, 'status': 1, 'has_logs': 1, 'logs': {'$slice': 1}}
+                                     'start': 1, 'started_at': 1, 'end': 1, 'status': 1, 'has_logs': 1,
+                                     'logs': {'$slice': 1}}
         ).sort([("start", -1)]).limit(limit)
         for item in cursor:
             start = item.get("start")
@@ -552,23 +645,47 @@ def get_queue_tasks(limit=100):
                 "type": "File" if item.get("type") == "file" else "URL",
                 "status": status,
                 "status_label": STATUS_LABELS.get(status, status.replace('_', ' ').capitalize()),
-                "vnc": vnc_state(item.get("task", ""), item.get("interactive"), status),
+                "vnc": vnc_state(item.get("task", ""), item.get("interactive"), status,
+                                 item.get("started_at") or start),
                 "submitted": _relative_time(start),
                 "duration": _format_duration(start, end),
             })
     return tasks
 
 
-def get_queue_kpis(tasks):
+# task_status() of shared/lifecycle.py, computed by MongoDB for every document
+_STATE_EXPRESSION = {'$cond': [
+    {'$in': ['$status', sorted(TERMINAL | {'running', 'queued'})]}, '$status',
+    {'$cond': [{'$ifNull': ['$end', False]}, 'completed',
+               {'$cond': [{'$or': [{'$eq': ['$has_logs', True]},
+                                   {'$gt': [{'$size': {'$ifNull': ['$logs', []]}}, 0]}]},
+                          'running', 'queued']}]}]}
+
+
+def count_states(match):
     '''
-    summary counters for the queue KPI row
+    {state: count} for the tasks matching match, in one aggregation
     '''
+    counts = {}
+    with ignore_exception(Exception):
+        for row in CLIENT[defaultdb["dbname"]][defaultdb["taskdblogscoll"]].aggregate([
+                {'$match': match}, {'$group': {'_id': _STATE_EXPRESSION, 'n': {'$sum': 1}}}]):
+            counts[row['_id']] = row['n']
+    return counts
+
+
+def get_queue_kpis(tasks=None):
+    '''
+    summary counters for the queue KPI row, over all of the user's tasks
+    '''
+    owner_id = request_owner_id()
+    counts = count_states({'owner_id': owner_id}) if owner_id else {}
     return {
-        "total": len(tasks),
-        "running": sum(1 for t in tasks if t["status"] == "running"),
-        "queued": sum(1 for t in tasks if t["status"] == "queued"),
-        "completed": sum(1 for t in tasks if t["status"] in TERMINAL),
-        "failed": sum(1 for t in tasks if t["status"] in PROBLEM_STATES),
+        "total": sum(counts.values()),
+        "running": counts.get("running", 0),
+        "queued": counts.get("queued", 0),
+        "completed": sum(n for state, n in counts.items() if state in TERMINAL),
+        "failed": sum(n for state, n in counts.items() if state in PROBLEM_STATES),
     }
 
 
@@ -612,6 +729,25 @@ def _as_text(value):
     return str(value or '')
 
 
+_BODY_OPEN = re.compile(rb'<body[^>]*>', re.IGNORECASE)
+
+
+def report_body(html):
+    '''
+    the inner <body> of a stored report. Reports come from backend/template.html, whose
+    content is escaped by Jinja, so the literal tags only appear once: slicing replaces a
+    full BeautifulSoup parse on every report view.
+    '''
+    if isinstance(html, str):
+        html = html.encode('utf-8')
+    opening = _BODY_OPEN.search(html)
+    closing = html.lower().rfind(b'</body>')
+    if opening and closing > opening.end():
+        return html[opening.end():closing].decode('utf-8', 'ignore')
+    found = BeautifulSoup(html, 'html.parser').find('body')
+    return found.decode_contents() if found else html.decode('utf-8', 'ignore')
+
+
 def load_report_summary(task_id):
     '''
     the structured summary qbreport stores next to the HTML report (empty dict if absent)
@@ -632,6 +768,8 @@ def report_run_details(task_id):
     status = task_status(doc) if doc else 'completed'
     start, end = doc.get("start"), doc.get("end")
     summary = load_report_summary(task_id)
+    if summary:
+        with_availability(summary)
     url_info = summary.get("url_analysis", {}) or {}
     page = summary.get("page_content", {}) or {}
     cert = summary.get("ssl_certificate", {}) or {}
@@ -659,6 +797,7 @@ def report_run_details(task_id):
         "timeouts": [doc.get("url_timeout"), doc.get("analyzer_timeout")],
         "proxy": bool(doc.get("use_proxy")),
         "unreachable": explain_reachability(summary.get("reachability")),
+        "availability": summary.get("availability") or {},
         "unreachable_detail": (summary.get("reachability") or {}).get("detail", ''),
         "retry": retry_without_tor(doc),
     }
@@ -728,8 +867,7 @@ class CustomReportView(BaseView):
         with ignore_exception(Exception):
             item = get_it_fs(defaultdb["dbname"], {"task": task_id, 'contentType': 'text/html'})
             if item:
-                found = BeautifulSoup(item, 'html.parser').find('body')
-                body = found.decode_contents() if found else item.decode('utf-8', 'ignore')
+                body = report_body(item)
         return self.render("report.html", task_id=task_id, report_body=body, run=report_run_details(task_id))
 
     @expose('/<task_id>/json')
@@ -884,7 +1022,7 @@ class CheckTask(BaseView):
                     if item["end"]:
                         item = get_it_fs(defaultdb["dbname"], {"task": json_content["task"], 'contentType': 'text/html'})
                         if item:
-                            return BeautifulSoup(item).find('body').decode_contents()
+                            return report_body(item)
                         return "Something wrong"
             return ""
         return self.render("activelogs.html")
@@ -943,71 +1081,104 @@ def update_gridfs_report(task_id, new_screenshot_base64, new_full_screenshot_bas
         print(f"Error updating GridFS report: {e}", flush=True)
 
 
+LIVE_ACTIONS = ('click', 'scroll', 'close', 'screenshot')
+# a full-page PNG (16000 px max) in base64, plus the viewport one, fits comfortably
+LIVE_RESPONSE_LIMIT = 96 * 1024 * 1024
+LIVE_SOCKET_TIMEOUT = 30
+
+
+def live_command(payload):
+    '''
+    the only commands forwarded to a sandbox, with bounded, typed arguments
+    '''
+    if not isinstance(payload, dict) or payload.get('action') not in LIVE_ACTIONS:
+        raise ValueError('action must be one of: ' + ', '.join(LIVE_ACTIONS))
+    command = {'action': payload['action']}
+
+    def number(name, low, high):
+        value = payload.get(name, 0)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+            raise ValueError(f'{name} must be a number between {low} and {high}')
+        return int(value)
+
+    if command['action'] == 'click':
+        command.update(x=number('x', 0, 20000), y=number('y', 0, 20000), is_full=bool(payload.get('is_full')))
+    elif command['action'] == 'scroll':
+        command['amount'] = number('amount', -100000, 100000)
+    if payload.get('screenshot'):
+        command['screenshot'] = True
+    return command
+
+
+def ask_sandbox(socket_path, command):
+    '''
+    one request/answer over the task's control socket, bounded in time and size
+    '''
+    import socket
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(LIVE_SOCKET_TIMEOUT)
+    try:
+        client.connect(socket_path)
+        client.sendall(dumps(command).encode('utf-8'))
+        chunks, size = [], 0
+        while True:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > LIVE_RESPONSE_LIMIT:
+                raise ValueError('Sandbox answer too large')
+            chunks.append(chunk)
+    finally:
+        client.close()
+    answer = loads(b''.join(chunks).decode('utf-8'))
+    if not isinstance(answer, dict):
+        raise ValueError('Invalid sandbox answer')
+    return answer
+
+
 @APP.route('/live_interact/<task_id>', methods=['POST'])
 @CSRF.exempt
 def live_interact(task_id):
     if not check_api_auth():
         return jsonify(error="Unauthorized"), 401
-        
-    json_content = request.get_json(silent=True) or {}
-    
-    socket_path = path.join(json_settings[environ["project_env"]]["output_folder"], task_id, "control.sock")
-    if not path.exists(socket_path):
-        return jsonify(error="Session not active or socket not found"), 404
-        
-    import socket
-    import json
     try:
-        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        client.connect(socket_path)
-        client.sendall(json.dumps(json_content).encode('utf-8'))
-        
-        response_chunks = []
-        while True:
-            chunk = client.recv(4096)
-            if not chunk:
-                break
-            response_chunks.append(chunk)
-        client.close()
-        
-        res = json.loads(b''.join(response_chunks).decode('utf-8'))
-        if res.get('status') == 'ok':
-            new_screenshot = res.get('screenshot')
-            new_full_screenshot = res.get('full_screenshot')
-            if new_screenshot:
-                update_gridfs_report(task_id, new_screenshot, new_full_screenshot)
+        command = live_command(request.get_json(silent=True))
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
 
-            if json_content.get('action') == 'close':
-                try:
-                    output_dir = path.join(json_settings[environ["project_env"]]["output_folder"], task_id)
-                    session_path = path.join(output_dir, "vnc_session.json")
-                    video_path = path.join(output_dir, "session.mp4")
-                    has_vid = path.exists(video_path) and path.getsize(video_path) > 1000
-                    sdata = {"task": task_id}
-                    if path.exists(session_path):
-                        with open(session_path, 'r') as sf:
-                            sdata = json.load(sf)
-                    sdata["status"] = "ended"
-                    sdata["has_video"] = has_vid
-                    with open(session_path, 'w') as sf:
-                        json.dump(sdata, sf)
+    output_dir = task_output_dir(task_id)
+    if not is_task_socket(output_dir, "control.sock"):
+        return jsonify(error="Session not active or socket not found"), 404
+    try:
+        res = ask_sandbox(path.join(output_dir, "control.sock"), command)
+    except Exception as error:
+        APP.logger.warning('live_interact %s: %s', task_id, error)
+        return jsonify(error="The live session did not answer"), 502
+    if res.get('status') != 'ok':
+        return jsonify(error='The live session refused the command'), 502
 
-                    v_port = sdata.get("vnc_port")
-                    if v_port:
-                        try:
-                            import redis
-                            rd = redis.from_url(json_settings[environ["project_env"]]["redis_settings"])
-                            rd.srem("active_vnc_ports", v_port)
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
+    new_screenshot = res.get('screenshot')
+    if isinstance(new_screenshot, str) and new_screenshot:
+        full = res.get('full_screenshot')
+        update_gridfs_report(task_id, new_screenshot, full if isinstance(full, str) else None)
 
-            return jsonify(res)
-        else:
-            return jsonify(error=res.get('message', 'Error from sandbox')), 500
-    except Exception as e:
-        return jsonify(error=f"Connection error: {str(e)}"), 500
+    if command['action'] == 'close':
+        # The box itself records the end of the session in vnc_session.json; this service
+        # never writes into a sandbox's folder. It only frees the session's port lease, which
+        # it can do for this task alone.
+        saved = read_task_json(output_dir, "vnc_session.json", max_size=16 * 1024, default={}) or {}
+        port = saved.get("vnc_port") if isinstance(saved, dict) else None
+        if isinstance(port, int):
+            vncports.release(port, task_id)
+
+    answer = {'status': 'ok'}
+    if 'message' in res and isinstance(res['message'], str):
+        answer['message'] = res['message'][:200]
+    for key in ('screenshot', 'full_screenshot'):
+        if isinstance(res.get(key), str):
+            answer[key] = res[key]
+    return jsonify(answer)
 
 
 @APP.route('/live_interact/<task_id>/status', methods=['GET'])
@@ -1015,10 +1186,9 @@ def live_interact(task_id):
 def live_interact_status(task_id):
     if not check_api_auth():
         return jsonify(error="Unauthorized"), 401
-    
+
     saved, _, is_active, output_dir = read_vnc_session(task_id)
-    video_path = path.join(output_dir, "session.mp4")
-    has_video = (not is_active) and path.exists(video_path) and path.getsize(video_path) > 1000
+    has_video = (not is_active) and bool(session_video_size(output_dir))
 
     data = {
         "task": task_id,
@@ -1026,12 +1196,14 @@ def live_interact_status(task_id):
         "status": "active" if is_active else "ended",
         "vnc_port": saved.get("vnc_port"),
         "vnc_token": saved.get("vnc_token") if is_active else None,
-        "record_vnc": saved.get("record_vnc", False),
+        "record_vnc": bool(saved.get("record_vnc", False)),
         "has_video": has_video,
         "video_url": f"/api/v1/tasks/{task_id}/video" if has_video else None
     }
 
-    return jsonify(data)
+    response = jsonify(data)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 @APP.route('/api/v1/tasks/<task_id>/video', methods=['GET'])
@@ -1039,14 +1211,18 @@ def live_interact_status(task_id):
 def get_task_video(task_id):
     if not check_api_auth():
         return jsonify(error="Unauthorized"), 401
-    video_path = path.join(json_settings[environ["project_env"]]["output_folder"], task_id, "session.mp4")
-    if not path.exists(video_path):
+    try:
+        # opened without following links: a sandbox cannot point this at another file
+        handle = open_task_file(task_output_dir(task_id), "session.mp4")
+    except OSError:
         return jsonify(error="No video recording found for this task"), 404
-    return send_file(video_path, mimetype='video/mp4')
-
-
-
-
+    try:
+        # /proc/self/fd/N reopens the very file just validated (not the name, which the
+        # sandbox could swap), and lets Werkzeug serve byte ranges for seeking
+        return send_file('/proc/self/fd/{}'.format(handle.fileno()), mimetype='video/mp4',
+                         conditional=True, etag=False, max_age=0)
+    finally:
+        handle.close()
 
 
 def api_key_collection():
@@ -1092,6 +1268,24 @@ def owned_task(task_id):
     if item:
         g.task_doc = item
     return item
+
+
+def admission_refusal(owner_id):
+    '''
+    why a new task cannot be queued now (too many unfinished tasks for this user, or in
+    total), else None. Counted before the insert: concurrent submissions can overshoot by
+    the number of simultaneous requests, never more.
+    '''
+    config = json_settings[environ['project_env']]
+    collection = CLIENT[defaultdb['dbname']][defaultdb['taskdblogscoll']]
+    unfinished = {'end': None, 'status': {'$in': ['queued', 'running']}}
+    per_user = int(config.get('max_active_tasks_per_user', 5))
+    if collection.count_documents(dict(unfinished, owner_id=owner_id), limit=per_user) >= per_user:
+        return f'You already have {per_user} analyses queued or running; wait for one to finish.'
+    total = int(config.get('max_active_tasks_total', 25))
+    if collection.count_documents(unfinished, limit=total) >= total:
+        return 'The sandbox is at capacity; try again in a minute.'
+    return None
 
 
 def enqueue_owned_task(result):
@@ -1180,7 +1374,7 @@ def api_analyze():
     try:
         url_validators.url(url)
     except Exception:
-        return jsonify(error=f"Invalid URL format: '{url}'"), 400
+        return jsonify(error="Invalid URL format."), 400
 
     task_id = str(uuid4())
     result = {
@@ -1189,7 +1383,6 @@ def api_analyze():
         "buffer": url,
         "scheme_fallback": scheme_fallback,
         "use_proxy": bool(data.get("use_tor", data.get("use_proxy", True))),
-        "proxy": data.get("proxy", "socks5://proxy:9050"),
         "no_redirect": bool(data.get("no_redirect", False)),
         "take_screenshot": bool(data.get("take_screenshot", data.get("take_full_screenshot", True))),
         "take_full_screenshot": bool(data.get("take_full_screenshot", False)),
@@ -1198,11 +1391,15 @@ def api_analyze():
         "record_vnc": bool(data.get("record_vnc", False)),
         "block_cookies": bool(data.get("block_cookies", True)),
         **timeouts,
-        "useragent": data.get("useragent", "Chrome"),
-        "useragent_mapped": SWITCHES_MAPPED.get(data.get("useragent", "Chrome"), SWITCHES_MAPPED['Chrome'])
+        # only a known profile name is stored; anything else falls back to the default
+        "useragent": data.get("useragent") if data.get("useragent") in SWITCHES_MAPPED else "Chrome",
+        "useragent_mapped": SWITCHES_MAPPED.get(data.get("useragent"), SWITCHES_MAPPED['Chrome'])
     }
-    if result['use_proxy'] and not result['proxy']:
-        result['proxy'] = 'socks5://proxy:9050'
+    refused = admission_refusal(result['owner_id'])
+    if refused:
+        response = jsonify(error=refused)
+        response.headers['Retry-After'] = '60'
+        return response, 429
 
     enqueue_owned_task(result)
 
@@ -1258,6 +1455,12 @@ def api_task_summary(task_id):
 
     state = task_status(task_doc)
     if state in TERMINAL and state != 'completed':
+        # A target that could not be loaded is a finding (phishing pages are taken down
+        # quickly), not a broken analysis: its summary is served, flagged page_unavailable.
+        stored = load_report_summary(task_id) if state == 'failed' else {}
+        if stored and with_availability(stored)['page_unavailable']:
+            stored.update(status=state, error=task_doc.get('error') or '')
+            return summary_response(task_id, stored)
         return jsonify(task_id=task_id, status=state,
                        error=task_doc.get('error') or 'Analysis did not complete successfully'), 422
 
@@ -1274,7 +1477,7 @@ def api_task_summary(task_id):
         if isinstance(ai_raw, bytes):
             ai_raw = ai_raw.decode('utf-8', 'ignore')
         summary = json.loads(ai_raw)
-        return summary_response(task_id, summary)
+        return summary_response(task_id, with_availability(summary))
 
     raw_analyzer = get_it_fs(defaultdb["dbname"], {"task": task_id, "contentType": "application/json"})
     if not raw_analyzer:
@@ -1307,7 +1510,8 @@ def api_task_summary(task_id):
                 "has_credit_card_inputs": heuristics.get("has_credit_card_inputs", False),
                 "form_action_targets": heuristics.get("form_actions", []),
                 "detected_brands": heuristics.get("detected_brands", []),
-                "brand_domain_mismatch": heuristics.get("brand_domain_mismatch", False)
+                "brand_domain_mismatch": heuristics.get("brand_domain_mismatch", False),
+                "takedown_notice": heuristics.get("takedown_notice")
             },
             "ssl_certificate": {
                 "issuer": cert.get("Issuer", ""),
@@ -1318,11 +1522,13 @@ def api_task_summary(task_id):
             },
             "dns_records": dns,
             "threat_indicators": heuristics.get("threat_indicators", []),
+            "reachability": table_field(parsed_analyzer, 'extracted_table', 'reachability'),
             "screenshot_url": f"/api/v1/tasks/{task_id}/screenshot"
         }
-        return summary_response(task_id, fallback_summary, parsed_analyzer)
+        return summary_response(task_id, with_availability(fallback_summary), parsed_analyzer)
     except Exception as ex:
-        return jsonify(error=f"Error compiling summary: {str(ex)}"), 500
+        APP.logger.warning('summary %s: %s', task_id, ex)
+        return jsonify(error="Error compiling summary."), 500
 
 
 @APP.route('/api/v1/tasks/<task_id>/screenshot', methods=['GET'])
@@ -1436,14 +1642,59 @@ ADMIN.add_view(CustomTaskLogView(name='Task Log', endpoint='tasklog'))
 ADMIN.add_view(CheckTask('Task', endpoint='task', menu_icon_type='glyph', menu_icon_value='glyphicon-user'))
 
 
+APP.permanent_session_lifetime = timedelta(minutes=60)
+
+
 @APP.before_request
 def before_request():
     '''
     needed session fields
     '''
     session.permanent = True
-    APP.permanent_session_lifetime = timedelta(minutes=60)
     session.modified = True
+    g.csp_nonce = secrets.token_urlsafe(18)
+
+
+@APP.context_processor
+def inject_csp_nonce():
+    return {'csp_nonce': lambda: getattr(g, 'csp_nonce', '')}
+
+
+def content_security_policy():
+    '''
+    scripts only from this site or carrying this response's nonce: inline scripts and
+    on* attributes inside stored report HTML never run. Live sessions are framed from the
+    VNC ports of this same host.
+    '''
+    host = urlsplit('//' + (request.host or 'localhost')).hostname or 'localhost'
+    if ':' in host:
+        host = '[' + host + ']'
+    return '; '.join([
+        "default-src 'self'",
+        "script-src 'self' 'nonce-{}'".format(getattr(g, 'csp_nonce', '')),
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' data: https://fonts.gstatic.com",
+        "img-src 'self' data: blob:",
+        "media-src 'self' blob:",
+        "connect-src 'self'",
+        "frame-src http://{0}:* https://{0}:*".format(host),
+        "object-src 'none'",
+        "base-uri 'self'",
+        "form-action 'self'",
+        "frame-ancestors 'self'",
+    ])
+
+
+@APP.after_request
+def security_headers(response):
+    response.headers.setdefault('Content-Security-Policy', content_security_policy())
+    response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('Referrer-Policy', 'same-origin')
+    response.headers.setdefault('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()')
+    if request.is_secure:
+        response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000')
+    return response
 
 
 def handle_all_errors(error):

@@ -115,6 +115,17 @@
         });
     }
 
+    // section headers open and close their table (stored reports carry no inline handlers)
+    function bindSections() {
+        document.addEventListener('click', function (event) {
+            var th = event.target.closest('.tablewrapper thead th');
+            if (!th) return;
+            var node = th.closest('.tablewrapper');
+            var body = node.querySelector('tbody');
+            if (body) setOpen(node, body.style.display === 'none');
+        });
+    }
+
     function bindCopy() {
         document.addEventListener('click', function (event) {
             var button = event.target.closest('[data-copy]');
@@ -198,6 +209,7 @@
     function init() {
         distribute();
         bindTabs();
+        bindSections();
         bindCopy();
         watchProgress();
     }

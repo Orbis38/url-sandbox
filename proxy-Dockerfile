@@ -1,7 +1,7 @@
-FROM alpine:latest
+FROM alpine:3.21
 RUN apk update && apk upgrade && apk add tor curl
 COPY /proxy/torrc /etc/tor/torrc
+COPY --chmod=0755 /proxy/healthcheck.sh /usr/local/bin/tor-healthcheck
 EXPOSE 9050/tcp
-EXPOSE 9051/tcp
-EXPOSE 53/udp
+HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=30 CMD ["/usr/local/bin/tor-healthcheck"]
 CMD ["/usr/bin/tor", "-f", "/etc/tor/torrc"]

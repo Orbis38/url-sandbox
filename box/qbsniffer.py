@@ -42,7 +42,17 @@ class QSniffer():
         with self.pending_lock:
             packets, self.pending = self.pending, []
         if packets:
-            self.logs.insert_multiple(packets)
+            # one JSON round trip per batch (it turns scapy field objects into plain values)
+            try:
+                rows = jloads(jdumps(packets, cls=ComplexEncoder))
+            except (TypeError, ValueError):
+                rows = []
+                for packet in packets:  # keep every packet that can be encoded
+                    try:
+                        rows.append(jloads(jdumps(packet, cls=ComplexEncoder)))
+                    except (TypeError, ValueError):
+                        pass
+            self.logs.insert_multiple(rows)
 
     def add_packet(self, packet):
         with self.pending_lock:
@@ -64,6 +74,9 @@ class QSniffer():
         self.pending_lock = Lock()
         self.flush_event = ThreadEvent()
 
+        # the interface MAC never changes during a capture: look it up once, not per packet
+        own_mac = get_if_hwaddr(conf.iface).lower()
+
         def capture_logic(packet):
             hex_payloads, _fields = {}, {}
             _layers = list(self.get_layers(packet))
@@ -72,8 +85,8 @@ class QSniffer():
                 if _q_s.method == "ALL":
                     # only incoming packets - hmmmm
                     received = False
-                    if packet.haslayer(Ether) and packet[Ether].dst == get_if_hwaddr(conf.iface).lower():
-                        if packet[Ether].src != get_if_hwaddr(conf.iface).lower():
+                    if packet.haslayer(Ether) and packet[Ether].dst == own_mac:
+                        if packet[Ether].src != own_mac:
                             for layer in _layers:
                                 try:
                                     _fields[layer] = packet[layer].fields
@@ -82,9 +95,8 @@ class QSniffer():
                                         received = True
                                 except Exception as e:
                                     pass
-                            dumped = jdumps({'type': 'received', 'time': datetime.now().isoformat(), 'ip': _q_s.current_ip, 'mac': _q_s.current_mac, 'layers': _layers, 'fields': _fields, "payload": hex_payloads}, cls=ComplexEncoder)
-                            _q_s.add_packet(jloads(dumped))
-                    if not received and packet.haslayer(Ether) and packet[Ether].src == get_if_hwaddr(conf.iface).lower():
+                            _q_s.add_packet({'type': 'received', 'time': datetime.now().isoformat(), 'ip': _q_s.current_ip, 'mac': _q_s.current_mac, 'layers': _layers, 'fields': _fields, "payload": hex_payloads})
+                    if not received and packet.haslayer(Ether) and packet[Ether].src == own_mac:
                         for layer in _layers:
                             try:
                                 _fields[layer] = packet[layer].fields
@@ -92,12 +104,13 @@ class QSniffer():
                                     hex_payloads[layer] = hexlify(_fields[layer]["load"])
                             except Exception as e:
                                 pass
-                        dumped = jdumps({'type': 'sent', 'time': datetime.now().isoformat(), 'ip': _q_s.current_ip, 'mac': _q_s.current_mac, 'layers': _layers, 'fields': _fields, "payload": hex_payloads}, cls=ComplexEncoder)
-                        _q_s.add_packet(jloads(dumped))
+                        _q_s.add_packet({'type': 'sent', 'time': datetime.now().isoformat(), 'ip': _q_s.current_ip, 'mac': _q_s.current_mac, 'layers': _layers, 'fields': _fields, "payload": hex_payloads})
             except BaseException:
                 pass
 
-        capture = AsyncSniffer(filter=self.filter, iface=self.interface, prn=capture_logic, store=False)
+        # an empty filter means everything: passing None skips compiling it, which would need
+        # libpcap or tcpdump in the image
+        capture = AsyncSniffer(filter=self.filter or None, iface=self.interface, prn=capture_logic, store=False)
         capture.start()
         try:
             while not self.stop_event.is_set():
@@ -121,5 +134,9 @@ class QSniffer():
             self.stop_event.set()
             self.sniffer.join(timeout=3)
             if self.sniffer.is_alive():
-                self.sniffer.terminate()
-                self.sniffer.join()
+                try:
+                    # the sniffer runs as root while this process may have dropped privileges
+                    self.sniffer.terminate()
+                    self.sniffer.join(timeout=3)
+                except OSError:
+                    pass

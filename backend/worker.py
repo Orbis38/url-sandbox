@@ -5,7 +5,7 @@
 
 from os import environ, path, makedirs
 from uuid import UUID
-from time import sleep
+from time import sleep, monotonic
 from docker import from_env
 from binascii import hexlify
 from json import dumps as jdumps
@@ -13,7 +13,8 @@ from celery import Celery
 from tldextract import extract as textract
 from qbreport import make_report
 from shared.settings import json_settings
-from shared.logger import log_string, setup_task_logger, ignore_exception, cancel_task_logger
+from shared.logger import log_string, log_lines, setup_task_logger, ignore_exception, cancel_task_logger
+from shared import vncports
 from shared.retention import cleanup_expired_analyses
 from shared.mongodbconn import ensure_indexes
 from shared.security import validate_timeouts
@@ -41,57 +42,73 @@ except Exception as _ce:
     print(f"Worker startup retention check: {_ce}", flush=True)
 
 
-def find_free_port(start=6080, end=6100):
-    allocated = set()
+def find_free_port(task, parsed=None):
+    '''
+    lease a host port for a live session (atomic, bounded by max_concurrent_vnc)
+    '''
+    bound = set()
     try:
         for c in DOCKER_CLIENT.containers.list():
-            ports_dict = c.ports or {}
-            for port_list in ports_dict.values():
-                if port_list:
-                    for binding in port_list:
-                        hp = binding.get('HostPort')
-                        if hp:
-                            allocated.add(int(hp))
+            for port_list in (c.ports or {}).values():
+                for binding in port_list or []:
+                    if binding.get('HostPort'):
+                        bound.add(int(binding['HostPort']))
     except Exception:
         pass
-
-    try:
-        import redis
-        rd = redis.from_url(json_settings[environ["project_env"]]["redis_settings"])
-        active_in_redis = rd.smembers("active_vnc_ports") or set()
-        for p in list(active_in_redis):
-            try:
-                port_num = int(p)
-                if port_num not in allocated:
-                    rd.srem("active_vnc_ports", p)
-                else:
-                    allocated.add(port_num)
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-    for port in range(start, end):
-        if port not in allocated:
-            try:
-                import redis
-                rd = redis.from_url(json_settings[environ["project_env"]]["redis_settings"])
-                rd.sadd("active_vnc_ports", port)
-            except Exception:
-                pass
-            return port
-    return start
+    # ports of our own sessions are both leased and published: only unleased ones are skipped
+    leased = set(vncports.leased_ports())
+    return vncports.acquire(task, vncports.lease_seconds(parsed), bound - leased)
 
 
-def release_vnc_port(port):
-    if not port:
-        return
-    try:
-        import redis
-        rd = redis.from_url(json_settings[environ["project_env"]]["redis_settings"])
-        rd.srem("active_vnc_ports", port)
-    except Exception:
-        pass
+def release_vnc_port(port, task):
+    vncports.release(port, task)
+
+
+def wait_for_tor(task, budget=60):
+    '''
+    wait until the Tor gateway reports a complete bootstrap (its Compose healthcheck). The
+    sandbox no longer talks to Tor's ControlPort, so readiness is checked here, once.
+    '''
+    deadline = monotonic() + budget
+    while True:
+        health = None
+        try:
+            found = DOCKER_CLIENT.containers.list(filters={'label': 'com.docker.compose.service=proxy'})
+            if not found:
+                return False
+            health = found[0].attrs.get('State', {}).get('Health', {}).get('Status')
+        except Exception:
+            return False
+        if health in (None, 'healthy'):
+            return True
+        if monotonic() >= deadline:
+            log_string("Tor gateway not bootstrapped yet (health: {}); proceeding".format(health), task=task)
+            return False
+        sleep(2)
+
+
+def browser_locale(parsed):
+    '''
+    timezone and language the sandbox browser presents, coherent with its exit IP
+    '''
+    config = json_settings[environ["project_env"]]
+    key = 'browser_locale_tor' if parsed.get('use_proxy') else 'browser_locale'
+    default = {'timezone': 'UTC', 'language': 'en-US'}
+    return dict(default, **(config.get(key) or {}))
+
+
+def box_run_options(parsed):
+    '''
+    resource limits and privileges of a disposable sandbox. The box starts as root only to
+    start the optional packet sniffer and hand its folder to an unprivileged user; it keeps
+    no other capability (see box/run.py).
+    '''
+    limits = dict(json_settings[environ["project_env"]].get("box_limits") or {})
+    caps = ['CHOWN', 'SETUID', 'SETGID']
+    if parsed.get('sniffer_on'):
+        caps.append('NET_RAW')
+    return dict(limits, cap_drop=['ALL'], cap_add=caps,
+                security_opt=['no-new-privileges:true'], init=True)
 
 
 @CELERY.task(bind=True, name=json_settings[environ["project_env"]]["worker"]["name"], queue=json_settings[environ["project_env"]]["worker"]["queue"], soft_time_limit=json_settings[environ["project_env"]]["worker"]["task_time_limit"], time_limit=json_settings[environ["project_env"]]["worker"]["task_time_limit"] + 10, max_retries=0, default_retry_delay=5)
@@ -114,14 +131,17 @@ def analyze_url(self, parsed):
             pass
         log_string(parsed["domain"], task=parsed['task'])
         parsed['locations'] = dict(json_settings[environ["project_env"]]["task_logs"])
+        parsed['interactive_max_lifetime'] = int(json_settings[environ["project_env"]].get('interactive_max_lifetime', 1800))
+        parsed['browser_locale'] = browser_locale(parsed)
         ports = None
         if parsed.get('interactive'):
-            vnc_port = find_free_port(6080, 6100)
+            vnc_port = find_free_port(parsed['task'], parsed)
             parsed['vnc_port'] = vnc_port
             ports = {'6080/tcp': vnc_port}
             log_string("Interactive mode: assigned host VNC port {}".format(vnc_port), task=parsed['task'])
         if parsed.get('use_proxy'):
             log_string("Routing via Tor proxy gateway", task=parsed['task'])
+            wait_for_tor(parsed['task'])
         else:
             log_string("Direct network connection (no proxy)", task=parsed['task'])
 
@@ -150,7 +170,8 @@ def analyze_url(self, parsed):
             detach=True,
             network="url-sandbox_frontend_box",
             ports=ports,
-            labels={'url-sandbox.managed': 'true', 'url-sandbox.task': parsed['task']}
+            labels={'url-sandbox.managed': 'true', 'url-sandbox.task': parsed['task']},
+            **box_run_options(parsed)
         )
         temp_logs = ""
         if parsed.get('interactive'):
@@ -188,20 +209,17 @@ def analyze_url(self, parsed):
                 log_string("Interactive analysis marker not seen in time; keeping session alive", task=parsed['task'])
         else:
             finished = False
-            for item in range(1, parsed['analyzer_timeout']):
-                try:
-                    temp_container.reload()
-                    if temp_container.status == 'exited':
-                        temp_logs = temp_container.logs()
-                        finished = b'Done!!' in temp_logs
-                        break
-                except Exception:
-                    pass
+            # block until the box exits (it prints Done!! last), instead of polling Docker
+            # and re-reading the whole log every second
+            try:
+                temp_container.wait(timeout=parsed['analyzer_timeout'])
+            except Exception:
+                pass
+            try:
                 temp_logs = temp_container.logs()
-                if len(temp_logs) > 1 and b"Done!!" in temp_logs:
-                    finished = True
-                    break
-                sleep(1)
+                finished = b'Done!!' in temp_logs
+            except Exception:
+                pass
             if not finished:
                 outcome, failure = 'timed_out', 'Analysis stopped before completion'
             try:
@@ -210,10 +228,8 @@ def analyze_url(self, parsed):
                 pass
 
         if len(temp_logs) > 0:
-            for item in temp_logs.split(b"\n"):
-                with ignore_exception(Exception):
-                    if len(item) > 0:
-                        log_string(item.decode("utf-8"), task=parsed['task'])
+            with ignore_exception(Exception):
+                log_lines(temp_logs.decode("utf-8", "replace").split("\n"), parsed['task'])
         log_string("Parsing output", task=parsed['task'])
         parsed['locations']['box_output'] = json_settings[environ["project_env"]]["output_folder"]
     except Exception as e:
@@ -226,7 +242,7 @@ def analyze_url(self, parsed):
             except Exception:
                 pass
             temp_container = None
-            release_vnc_port(parsed.get('vnc_port'))
+        release_vnc_port(parsed.get('vnc_port'), parsed['task'])
     try:
         if temp_container is not None and not parsed.get('interactive'):
             temp_container.stop()

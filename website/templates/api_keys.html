@@ -73,7 +73,7 @@
     </div>
   </section>
 </div>
-<script>
+<script nonce="{{ csp_nonce() }}">
 document.addEventListener('click', function (event) {
   var button = event.target.closest('[data-copy-target]');
   if (!button || !navigator.clipboard) return;

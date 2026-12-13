@@ -1,3 +1,31 @@
+# Current security status — 2026-12-12 update
+
+The findings below were addressed on 2026-12-12 (branch `fast`). Verification: unit suite
+(113 passed), rebuilt box/proxy/website/worker images, real Chromium runs in the box image,
+temporary MongoDB/Redis instances. Rebuild all images together and run `./run.sh` (or
+`scripts/init_secrets.py` + `scripts/migrate_db_credentials.sh` before `compose up`).
+
+| Finding | Status | What changed |
+|---|---|---|
+| R1 static credentials, root DB account | Fixed | Secrets in `.secrets/` generated per installation; app uses `urlsandbox_app` (readWrite on `urlsandbox`); migration script drops the published root account |
+| R4 resource exhaustion | Fixed (limits configurable) | Per-user/global admission (429), box memory/CPU/PID/shm limits, absolute live-session lifetime, `max_concurrent_vnc` enforced, maintenance stops overdue boxes |
+| R5 host-level control | Reduced | Worker and proxy no longer privileged, host Docker CLI/config mounts removed, shared code read-only, website output read-only, box drops all capabilities and runs the browser as an unprivileged user. Still open: the worker/maintenance Docker socket and Chromium `--no-sandbox` |
+| R6 VNC port allocation | Fixed | Atomic Redis leases with explicit capacity error; Created boxes reaped |
+| R7 "no redirect" | Fixed, with a documented limit | HTTP redirects not followed; all requests blocked after load; redirects by scripts during load detected and reported |
+| R9 open redirect | Fixed | `next` limited to local paths |
+| S1 sandbox-written symlinks | Fixed | `shared/safefs.py`: no link following for video, session metadata, reports, images |
+| S2 Tor ControlPort | Fixed | ControlPort loopback + cookie (healthcheck only); per-analysis stream isolation replaces `NEWNYM` |
+| S3 live control socket | Fixed | Timeout, response cap, validated commands |
+| S4 security headers | Fixed | CSP with per-response nonce (no inline script in reports), X-Frame-Options, nosniff, Referrer/Permissions-Policy |
+| S5 login timing | Fixed | bcrypt always runs; one message for unknown user and wrong password |
+| S6 client proxy field / error detail | Fixed | Field ignored, user agent restricted, generic errors |
+| S7 vulnerable dependencies | Fixed per pip-audit | Flask 3.1.3, Werkzeug 3.1.9, pymongo 4.20.3, requests 2.34.2, urllib3 2.8.0; MongoEngine and Flask-Markdown removed |
+
+Still open from the list below: R2 (egress policy), R3 (TLS/WSS), R8 (password policy and
+open registration), the CI workflow and the unpinned remaining dependencies.
+
+---
+
 # Current security status — 2026-10-08
 
 This report describes the current code and deployed Compose stack. Findings from the original commit remain documented separately in SECURITY_ASSESSMENT.md. Confirmed application behavior is distinguished from conditional post-compromise risks; no host/renderer exploit or dependency-CVE scan has been performed.

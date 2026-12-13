@@ -651,7 +651,7 @@ textarea.activelogs {
 /* scrollbars */
 .custom-scrollbar, .up-main { scrollbar-width: thin; scrollbar-color: #343944 var(--up-bg); }
 </style>
-<script>
+<script nonce="{{ csp_nonce() }}">
    var csrf_token = '{{ csrf_token() }}'
 </script>
 {% endblock %}
@@ -715,7 +715,7 @@ textarea.activelogs {
 {% endblock %}
 {% block tail_js %}
 {{ super() }}
-<script type="text/javascript">
+<script nonce="{{ csp_nonce() }}" type="text/javascript">
 $(document).ready(function(){
     function toggleSubmit() {
         var hasUrl = $("#buffer").val().trim().length > 0;

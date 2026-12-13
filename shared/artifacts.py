@@ -2,6 +2,10 @@
 from binascii import unhexlify
 from os import path, makedirs, replace, unlink
 from tempfile import NamedTemporaryFile
+from shared.safefs import read_task_bytes, UnsafeFile
+
+# a full-page PNG is capped at 16000 px of height; this bounds any image read from a task folder
+MAX_IMAGE_BYTES = 64 * 1024 * 1024
 
 ARTIFACT_NAMES = {
     'normal_image': ('normal.png', 'image/png'),
@@ -33,11 +37,10 @@ def read_image(task_dir, kind, value):
     expected, mime = ARTIFACT_NAMES[kind]
     if not isinstance(value, dict) or value.get('artifact') != expected:
         raise ValueError('Invalid image descriptor')
-    filename = path.join(task_dir, expected)
-    if path.islink(filename):
-        raise ValueError('Image symlinks are not allowed')
-    with open(filename, 'rb') as image:
-        return image.read(), mime
+    try:
+        return read_task_bytes(task_dir, expected, MAX_IMAGE_BYTES), mime
+    except UnsafeFile as error:
+        raise ValueError(f'Unsafe image file: {error}') from None
 
 
 def table_field(data, table_name, field, default=None):

@@ -36,13 +36,18 @@ def test_init_script_replaces_docker_created_directory(tmp_path):
     import shutil, subprocess, sys
     root = tmp_path / 'repo'
     (root / 'scripts').mkdir(parents=True)
-    shutil.copy(Path(__file__).resolve().parents[1] / 'scripts/init_session_secret.py', root / 'scripts')
+    for name in ('init_session_secret.py', 'init_secrets.py'):
+        shutil.copy(Path(__file__).resolve().parents[1] / 'scripts' / name, root / 'scripts')
     (root / '.secrets/flask-session.key').mkdir(parents=True)
     out = subprocess.run([sys.executable, str(root / 'scripts/init_session_secret.py')],
                          capture_output=True, text=True, check=True).stdout
     key = root / '.secrets/flask-session.key'
     assert key.is_file() and len(key.read_text().strip()) >= 48
-    assert 'Private session secret created' in out
+    assert 'Private flask-session.key created' in out
+    # every service credential is generated too, private on the host
+    assert oct((root / '.secrets').stat().st_mode & 0o777) == '0o700'
+    for name in ('redis-password', 'mongo-root-password', 'mongo-app-password'):
+        assert len((root / '.secrets' / name).read_text().strip()) >= 32
 
 
 @pytest.mark.parametrize('value', [-1, 0, 121, 10**9, True, 1.5, None, {}, 'invalid'])
@@ -124,8 +129,9 @@ def test_housekeeping_removes_only_old_stopped_project_boxes(env,tmp_path):
     other='url-sandbox_box_'+str(uuid4())
     containers=[box(own,60),box(recent,10),box(other,60,'other-image'),box('unrelated',60)]
     def listing(**kwargs):
-        assert kwargs['filters']['status']=='exited'
-        return containers
+        # exited boxes, and boxes stuck in Created after a failed start (none here)
+        assert kwargs['filters']['status'] in ('exited','created')
+        return containers if kwargs['filters']['status']=='exited' else []
     client=SimpleNamespace(containers=SimpleNamespace(list=listing))
     assert cleanup_finished_containers(client,str(tmp_path),now)==1
     assert removed==[own]
@@ -183,39 +189,6 @@ def test_targets_without_scheme_assume_https_and_flag_fallback(env, typed, store
         assert call['args'][0]['scheme_fallback'] is fallback
 
 
-def test_sandbox_falls_back_to_http_only_for_assumed_scheme():
-    from requests.exceptions import ConnectionError as RequestsConnectionError, RequestException
-    from test_performance import load_functions
-    calls = []
-
-    class Response:
-        history, headers, status_code = [], {}, 200
-        request = SimpleNamespace(headers={})
-        def close(self): pass
-
-    def rget(url, **kwargs):
-        calls.append(url)
-        if url.startswith('https://'):
-            raise RequestsConnectionError('TLS handshake failed')
-        return Response()
-
-    rows = []
-    from requests.exceptions import ProxyError, SSLError, Timeout
-    namespace = load_functions('box/qbsandbox.py', ['describe_request_error', 'record_unreachable', 'get_headers'], {
-        'rget': rget, 'RequestException': RequestException, 'Timeout': Timeout, 'SSLError': SSLError,
-        'ProxyError': ProxyError, 'get_cert': lambda *a: None})
-    table = SimpleNamespace(insert_multiple=rows.extend, insert=rows.append)
-    assumed = {'buffer': 'https://example.com', 'scheme_fallback': True, 'useragent_mapped': 'UA'}
-    namespace['get_headers'](assumed, table)
-    assert calls == ['https://example.com', 'http://example.com']
-    assert assumed['buffer'] == 'http://example.com' and rows
-
-    calls.clear()
-    typed = {'buffer': 'https://example.com', 'scheme_fallback': False, 'useragent_mapped': 'UA'}
-    namespace['get_headers'](typed, table)
-    assert calls == ['https://example.com'] and typed['buffer'] == 'https://example.com'
-
-
 def test_analyze_and_wait_opens_the_task_report(env):
     web, _, alice, _, dispatched = env
     client = logged_in(web, alice)
@@ -245,34 +218,6 @@ def test_task_status_is_never_cached(env):
     response = logged_in(web, alice).get('/api/v1/tasks/' + task)
     assert response.status_code == 200 and response.json['status'] == 'running'
     assert response.headers['Cache-Control'] == 'no-store'
-
-
-def test_unreachable_target_is_diagnosed_without_contacting_it_twice():
-    from requests.exceptions import ConnectTimeout, ProxyError, RequestException, SSLError, Timeout
-    from test_performance import load_functions
-    calls = []
-
-    class Answer:
-        def json(self): return {'IsTor': True}
-
-    def rget(url, **kwargs):
-        calls.append(url)
-        if 'check.torproject.org' in url:
-            return Answer()
-        raise ConnectTimeout('SOCKSHTTPSConnectionPool(host=pippo.com): timed out')
-
-    rows = []
-    namespace = load_functions('box/qbsandbox.py', ['describe_request_error', 'check_tor', 'record_unreachable', 'get_headers'], {
-        'rget': rget, 'RequestException': RequestException, 'Timeout': Timeout, 'SSLError': SSLError,
-        'ProxyError': ProxyError, 'get_cert': lambda *a: None, 'TOR_CHECK_URL': 'https://check.torproject.org/api/ip'})
-    table = SimpleNamespace(insert=rows.append, insert_multiple=rows.extend)
-    parsed = {'buffer': 'https://pippo.com', 'scheme_fallback': True, 'use_proxy': True,
-              'requests_proxy': 'socks5h://proxy:9050', 'useragent_mapped': 'UA'}
-    namespace['get_headers'](parsed, table)
-    # a timeout is "slow", not "no https": no http retry; only the Tor control check follows
-    assert calls == ['https://pippo.com', 'https://check.torproject.org/api/ip']
-    record = rows[0]['reachability']
-    assert record['kind'] == 'timeout' and record['via_tor'] and record['tor_ok'] is True
 
 
 def test_reachability_explanations():

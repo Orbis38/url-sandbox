@@ -139,7 +139,9 @@ def test_sniffer_batches_and_flushes_tail_without_per_packet_writes():
                and n.name in ('add_packet', 'flush_packets')]
     wrapper = ast.parse('class Buffer:\n    pass').body[0]
     wrapper.body = methods
-    namespace = {}
+    import json
+    # flush_packets converts each batch to plain JSON values in one round trip
+    namespace = {'jloads': json.loads, 'jdumps': json.dumps, 'ComplexEncoder': json.JSONEncoder}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])), 'sniffer_buffer', 'exec'), namespace)
     buffer = namespace['Buffer']()
     buffer.pending = []

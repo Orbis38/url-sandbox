@@ -11,8 +11,20 @@ from uuid import UUID, uuid4
 from assessment_helpers import ROOT
 
 
+def box_run_options(parsed):
+    return worker_function('box_run_options', json_settings=__import__('shared.settings', fromlist=['x']).json_settings,
+                           environ={'project_env': 'docker'})(parsed)
+
+
+def worker_function(name, **namespace):
+    source = ast.parse((ROOT / 'backend/worker.py').read_text())
+    node = next(n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    exec(compile(ast.Module(body=[node], type_ignores=[]), 'worker', 'exec'), namespace)
+    return namespace[name]
+
+
 def test_worker_mounts_only_task_directory_and_preserves_settings(env):
-    from shared.logger import setup_task_logger, cancel_task_logger, log_string, ignore_exception
+    from shared.logger import setup_task_logger, cancel_task_logger, log_string, log_lines, ignore_exception
     from shared.security import validate_timeouts
     from shared.reachability import failure_message
     web, db, alice, _, _ = env
@@ -21,6 +33,7 @@ def test_worker_mounts_only_task_directory_and_preserves_settings(env):
     class Container:
         status = 'exited'
         def reload(self): pass
+        def wait(self, timeout=None): return {'StatusCode': 0}
         def logs(self): return b'Done!!'
         def stop(self): pass
         def remove(self): pass
@@ -35,8 +48,9 @@ def test_worker_mounts_only_task_directory_and_preserves_settings(env):
         json_settings=web.json_settings, environ={'project_env': 'docker'}, path=os.path,
         makedirs=os.makedirs, UUID=UUID, textract=lambda _: SimpleNamespace(domain='example', suffix='com'),
         hexlify=hexlify, jdumps=json.dumps, make_report=lambda p: None,
-        release_vnc_port=lambda p: None, sleep=lambda s: None, validate_timeouts=validate_timeouts,
-        failure_message=failure_message)
+        release_vnc_port=lambda p, t: None, sleep=lambda s: None, validate_timeouts=validate_timeouts,
+        failure_message=failure_message, log_lines=log_lines, wait_for_tor=lambda t: True, browser_locale=lambda p: {},
+        box_run_options=box_run_options)
     source = ast.parse((ROOT / 'backend/worker.py').read_text())
     node = next(n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == 'analyze_url')
     node.decorator_list = []
@@ -50,6 +64,10 @@ def test_worker_mounts_only_task_directory_and_preserves_settings(env):
     assert len(launched) == 2
     for task, launch in zip(tasks, launched):
         assert launch['volumes'] == {f'/host/artifacts/{task}': {'bind': f'/output/{task}', 'mode': 'rw'}}
+        # bounded resources and no capability beyond dropping root (sniffer off)
+        assert launch['cap_drop'] == ['ALL'] and set(launch['cap_add']) == {'CHOWN', 'SETUID', 'SETGID'}
+        assert 'no-new-privileges:true' in launch['security_opt']
+        assert launch['mem_limit'] and launch['pids_limit'] and launch['nano_cpus']
     assert web.json_settings['docker']['task_logs']['box_output'] == '/output/'
 
 
@@ -87,7 +105,7 @@ import pytest
 
 @pytest.mark.parametrize('interactive', [False, True])
 def test_unreachable_page_fails_the_task_even_when_interactive(env, tmp_path, interactive):
-    from shared.logger import setup_task_logger, cancel_task_logger, log_string, ignore_exception
+    from shared.logger import setup_task_logger, cancel_task_logger, log_string, log_lines, ignore_exception
     from shared.security import validate_timeouts
     from shared.reachability import failure_message
     web, db, alice, _, _ = env
@@ -97,6 +115,7 @@ def test_unreachable_page_fails_the_task_even_when_interactive(env, tmp_path, in
     class Container:
         status = 'running' if interactive else 'exited'
         def reload(self): pass
+        def wait(self, timeout=None): return {'StatusCode': 0}
         def logs(self): return b'Done!!'
         def stop(self): pass
         def remove(self): pass
@@ -110,8 +129,9 @@ def test_unreachable_page_fails_the_task_even_when_interactive(env, tmp_path, in
         json_settings=web.json_settings, environ={'project_env': 'docker'}, path=os.path,
         makedirs=os.makedirs, UUID=UUID, textract=lambda _: SimpleNamespace(domain='pippo', suffix='com'),
         hexlify=hexlify, jdumps=json.dumps, make_report=lambda p: unreachable, find_free_port=lambda *a: 6080,
-        release_vnc_port=lambda p: None, sleep=lambda s: None, validate_timeouts=validate_timeouts,
-        failure_message=failure_message)
+        release_vnc_port=lambda p, t: None, sleep=lambda s: None, validate_timeouts=validate_timeouts,
+        failure_message=failure_message, log_lines=log_lines, wait_for_tor=lambda t: True, browser_locale=lambda p: {},
+        box_run_options=box_run_options)
     source = ast.parse((ROOT / 'backend/worker.py').read_text())
     node = next(n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == 'analyze_url')
     node.decorator_list = []

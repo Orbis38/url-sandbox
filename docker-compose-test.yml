@@ -4,7 +4,9 @@ services:
     build:
       context: .
       dockerfile: ./webinterface-Dockerfile
-    command: bash -c "/usr/local/bin/gunicorn --chdir website --worker-class=gevent --worker-connections=1000 --workers=1 -b :8000 web:APP"
+    # several processes: bcrypt, image work and report rendering are CPU-bound and would
+    # stall every other request of a single gevent process
+    command: bash -c "/usr/local/bin/gunicorn --chdir website --worker-class=gevent --worker-connections=1000 --workers=${URL_SANDBOX_WEB_WORKERS:-4} -b :8000 web:APP"
     ports:
       - "8000:8000"
     depends_on:
@@ -16,10 +18,13 @@ services:
       - frontend
       - backend
     volumes:
-      - ./shared:/website/shared:z
+      - ./shared:/website/shared:ro,z
       - ./.secrets/flask-session.key:/run/secrets/flask_session_key:ro,z
+      - ./.secrets/mongo-app-password:/run/secrets/mongo_app_password:ro,z
+      - ./.secrets/redis-password:/run/secrets/redis_password:ro,z
       - /etc/localtime:/etc/localtime:ro
-      - url-sandbox_output:/tmp/urlsandbox/output:z
+      # read-only: the website never writes into a sandbox's folder
+      - url-sandbox_output:/tmp/urlsandbox/output:ro,z
     healthcheck:
       disable: true 
 
@@ -30,7 +35,10 @@ services:
       dockerfile: ./backend-Dockerfile
     command: celery -A worker worker --concurrency=5 -l WARNING -Q analyze_url_queue
     restart: always
-    privileged: true
+    # not privileged: only the Docker socket is needed, and SELinux labelling is disabled so
+    # that the socket stays reachable on SELinux hosts
+    security_opt:
+      - label=disable
     environment:
       - project_env=docker
     depends_on:
@@ -43,16 +51,15 @@ services:
       - url-sandbox_logs:/tmp/urlsandbox/logs/
       - url-sandbox_output:/tmp/urlsandbox/output/:z
       - /etc/localtime:/etc/localtime:ro
-      - ./shared:/backend/shared
-      - /usr/bin/docker:/usr/bin/docker
+      - ./shared:/backend/shared:ro
+      - ./.secrets/mongo-app-password:/run/secrets/mongo_app_password:ro
+      - ./.secrets/redis-password:/run/secrets/redis_password:ro
       - /var/run/docker.sock:/var/run/docker.sock
-      - /root/.docker/config.json:/root/.docker/config.json
 
   proxy:
     build:
       context: .
       dockerfile: ./proxy-Dockerfile
-    privileged: true
     networks:
       - frontend_box
     volumes:
@@ -82,16 +89,27 @@ services:
     networks:
       - backend
     volumes:
-      - ./shared:/backend/shared
+      - ./shared:/backend/shared:ro
+      - ./.secrets/mongo-app-password:/run/secrets/mongo_app_password:ro
+      - ./.secrets/redis-password:/run/secrets/redis_password:ro
       - url-sandbox_output:/tmp/urlsandbox/output/
       - /var/run/docker.sock:/var/run/docker.sock
 
   redis:
     image: redis
     container_name: url-sandbox_redis
-    command: redis-server --appendonly yes --appendfsync everysec --requirepass changeme_927dhgs810d712fxs1
+    # the password comes from .secrets/redis-password, written to a root-only config file
+    # (not to the command line, where every process of the container could read it)
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        umask 077 && rm -f /tmp/redis.conf &&
+        printf 'requirepass %s\nappendonly yes\nappendfsync everysec\n' "$$(cat /run/secrets/redis_password)" > /tmp/redis.conf &&
+        chown redis /tmp/redis.conf &&
+        exec docker-entrypoint.sh redis-server /tmp/redis.conf
     volumes:
       - url-sandbox_redis_data:/data
+      - ./.secrets/redis-password:/run/secrets/redis_password:ro,z
     networks:
       - backend
       - frontend
@@ -110,9 +128,13 @@ services:
     volumes:
       - /etc/localtime:/etc/localtime:ro
       - url-sandbox_mongodb_data:/data/db
+      - ./.secrets/mongo-root-password:/run/secrets/mongo_root_password:ro,z
+      - ./.secrets/mongo-app-password:/run/secrets/mongo_app_password:ro,z
+      - ./mongodb-init:/docker-entrypoint-initdb.d:ro,z
     environment:
-      MONGO_INITDB_ROOT_USERNAME: changeme_9620eh26sfvka017fx
-      MONGO_INITDB_ROOT_PASSWORD: changeme_0cx821ncf7qg17ahx3
+      # used only when the volume is new; existing volumes: scripts/migrate_db_credentials.sh
+      MONGO_INITDB_ROOT_USERNAME: urlsandbox_admin
+      MONGO_INITDB_ROOT_PASSWORD_FILE: /run/secrets/mongo_root_password
     command: mongod --auth
 
 networks:

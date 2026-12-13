@@ -184,15 +184,21 @@ wait_on_web_interface () {
 }
 
 test_project () {
-    python3 scripts/init_session_secret.py || return 1
+    python3 scripts/init_secrets.py || return 1
 	ensure_docker
-	compose_cmd -f docker-compose-test.yml up --build
+	compose_cmd -f docker-compose-test.yml build || return 1
+	# existing database volumes move from the former published credentials to .secrets/
+	bash scripts/migrate_db_credentials.sh docker-compose-test.yml || return 1
+	compose_cmd -f docker-compose-test.yml up
 }
 
 dev_project () {
-    python3 scripts/init_session_secret.py || return 1
+    python3 scripts/init_secrets.py || return 1
 	ensure_docker
-	compose_cmd -f docker-compose-dev.yml up --build
+	compose_cmd -f docker-compose-dev.yml build || return 1
+	# existing database volumes move from the former published credentials to .secrets/
+	bash scripts/migrate_db_credentials.sh docker-compose-dev.yml || return 1
+	compose_cmd -f docker-compose-dev.yml up
 }
 
 stop_containers () {

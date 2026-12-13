@@ -20,12 +20,16 @@ from selenium.webdriver.common.by import By
 from tinydb import TinyDB
 from bs4 import BeautifulSoup
 from requests import get as rget
-from requests.exceptions import RequestException, Timeout, SSLError, ProxyError
 from networkx import Graph, circular_layout
 from io import BytesIO
 from dns.resolver import resolve
 from concurrent.futures import ThreadPoolExecutor
 from shared.artifacts import save_image, preview_jpeg
+from heuristics import assess
+from navigation import main_document, answered, describe_net_error
+from cdpguard import RedirectGuard
+from stealth import patch_chromedriver, simulate_presence
+from profiles import resolve as resolve_profile
 import matplotlib.pyplot as plt
 
 filterwarnings("ignore", category=DeprecationWarning)
@@ -121,24 +125,6 @@ def make_network(analyzer_table, network_graph, task_dir):
 TOR_CHECK_URL = 'https://check.torproject.org/api/ip'
 
 
-def describe_request_error(error):
-    '''
-    short, analyst-facing reason for a failed request (the raw text stays in "detail")
-    '''
-    text = str(error)
-    if isinstance(error, Timeout):
-        return 'timeout', 'the site did not answer in time'
-    if isinstance(error, SSLError):
-        return 'tls', 'the TLS handshake failed'
-    if any(marker in text for marker in ('NameResolution', 'Name or service not known', 'getaddrinfo')):
-        return 'dns', 'the domain could not be resolved'
-    if 'refused' in text.lower():
-        return 'refused', 'the connection was refused'
-    if isinstance(error, ProxyError):
-        return 'proxy', 'the proxy could not open the connection'
-    return 'connection', 'the connection failed'
-
-
 def check_tor(proxies, headers):
     '''
     is Tor itself routing traffic? asks the Tor Project, never the target
@@ -150,125 +136,123 @@ def check_tor(proxies, headers):
         return False, '{}: {}'.format(type(error).__name__, str(error)[:200])
 
 
-def record_unreachable(parsed, extracted_table, error, proxies, headers):
+def record_unreachable(parsed, extracted_table, error_text):
     '''
-    save why the target could not be reached, and with Tor whether Tor itself works,
-    so the report can tell "Tor is down" apart from "the site refuses Tor"
+    save why the browser could not reach the target, and with Tor whether Tor itself works,
+    so the report can tell "Tor is down" apart from "the site refuses Tor". The Tor check
+    asks the Tor Project, never the target.
     '''
-    kind, reason = describe_request_error(error)
-    via_tor = bool(proxies)
+    kind, reason = describe_net_error(error_text)
+    via_tor = bool(parsed.get('use_proxy') and parsed.get('proxy'))
     record = {'reachable': False, 'via_tor': via_tor, 'kind': kind, 'reason': reason,
-              'detail': '{}: {}'.format(type(error).__name__, str(error)[:300])}
+              'detail': (error_text or 'no answer before the page load timeout')[:300]}
     if via_tor:
-        record['tor_ok'], record['tor_detail'] = check_tor(proxies, headers)
+        proxy_url = parsed.get('requests_proxy') or parsed.get('proxy')
+        record['tor_ok'], record['tor_detail'] = check_tor({'http': proxy_url, 'https': proxy_url}, {})
     extracted_table.insert({'reachability': record})
     print("[SandBox] target unreachable: {} ({}){}".format(
         reason, record['detail'][:160], '' if not via_tor else ' | Tor working: {}'.format(record['tor_ok'])))
     return record
 
 
-def get_headers(parsed, extracted_table):
-    response = None
-    proxies, headers = None, {}
-    try:
-        headers = {'User-Agent': parsed['useragent_mapped']}
-        proxy_url = parsed.get('requests_proxy') or parsed.get('proxy')
-        proxies = None
-        if parsed.get('use_proxy') and proxy_url:
-            proxies = {'http': proxy_url,
-                       'https': proxy_url}
-        # One streamed inspection request, instead of HEAD plus a full-body GET.
-        try:
-            response = rget(parsed['buffer'], proxies=proxies, headers=headers, timeout=10, stream=True)
-        except RequestException as error:
-            # Scheme was not typed: https:// was assumed, so retry once over http://.
-            # The browser navigates later and uses parsed['buffer'], so it follows the fallback.
-            # A timeout means "slow" (typical over Tor), not "no https": retrying would only wait again.
-            if isinstance(error, Timeout) or not (parsed.get('scheme_fallback') and parsed['buffer'].startswith('https://')):
-                raise
-            fallback = 'http://' + parsed['buffer'][len('https://'):]
-            response = rget(fallback, proxies=proxies, headers=headers, timeout=10, stream=True)
-            parsed['buffer'] = fallback
-            print("[SandBox] https failed, fell back to http")
-        initial = response.history[0] if response.history else response
-        response_headers = dict(initial.headers, response_status=initial.status_code)
-        if response_headers:
-            extracted_table.insert_multiple([
-                {'Request_Headers': dict(initial.request.headers)},
-                {'Response_Headers': response_headers},
-            ])
-            print("[SandBox] extracted request and response headers")
-        get_cert(parsed, extracted_table, response)
-    except RequestException as e:
-        record_unreachable(parsed, extracted_table, e, proxies, headers)
-    except Exception as e:
-        print("[SandBox] get_headers failed: {}: {}".format(type(e).__name__, str(e)[:200]))
-    finally:
-        if response is not None:
-            response.close()
+def record_navigation(parsed, extracted_table, navigation, guard=None):
+    '''
+    request/response headers of the target's first answer, a redirect not followed, or why
+    the target did not answer: all from the browser's own navigation
+    '''
+    blocked = guard.blocked if guard is not None else None
+    if blocked:
+        parsed['_blocked_redirect'] = {'status': blocked['status'], 'location': blocked['location']}
+        extracted_table.insert({'blocked_redirect': parsed['_blocked_redirect']})
+    if guard is not None and guard.client_redirects:
+        parsed['_client_redirect'] = guard.client_redirects[0]
+    if not navigation or not (answered(navigation) or blocked):
+        record_unreachable(parsed, extracted_table, navigation and navigation.get('error'))
+        return
+    first = navigation['hops'][0]
+    # the status of the page the browser ended on (a 404/5xx is an answer, but no page)
+    final_status = blocked['status'] if blocked else next(
+        (hop['status'] for hop in reversed(navigation['hops']) if hop['status']), None)
+    extracted_table.insert({'reachability': {'reachable': True, 'http_status': final_status}})
+    if blocked:
+        response_headers = dict(blocked['headers'], response_status=blocked['status'])
+    else:
+        response_headers = dict(first['response_headers'], response_status=first['status'])
+    extracted_table.insert_multiple([
+        {'Request_Headers': first['request_headers']},
+        {'Response_Headers': response_headers},
+    ])
+    print("[SandBox] extracted request and response headers")
 
 
-def get_cert(parsed, extracted_table, response):
+CERT_NAMES = {b'CN': 'Common Name', b'OU': 'Organizational Unit', b'O': 'Organization', b'L': 'Locality',
+              b'ST': 'State Or Province Name', b'C': 'Country Name'}
+
+
+def describe_certificate(der):
+    '''
+    the report's Certificate section for one DER certificate
+    '''
+    import OpenSSL.crypto
+    X509 = OpenSSL.crypto.load_certificate(OpenSSL.crypto.FILETYPE_ASN1, der)
+
+    def names(components):
+        return [{CERT_NAMES[key]: value.decode('utf-8')} for key, value in components if key in CERT_NAMES]
+    details = {'Subjects': names(X509.get_subject().get_components()), 'Subject Hash': X509.get_subject().hash(),
+               'Issuer': names(X509.get_issuer().get_components()), 'Issuer Hash': X509.get_issuer().hash(),
+               'Extensions': []}
+    for extension in X509.to_cryptography().extensions:
+        name = extension.oid._name or extension.oid.dotted_string
+        details['Extensions'].append({name: str(extension.value)})
+    details.update({
+        'Expired': X509.has_expired(), 'Valid From': X509.get_notBefore().decode('utf-8'),
+        'Valid Until': X509.get_notAfter().decode('utf-8'),
+        'Signature Algorithm': X509.get_signature_algorithm().decode('utf-8'),
+        'Serial Number': X509.get_serial_number()})
+    for digest in ('md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512'):
+        details['{} Digest'.format(digest.upper())] = X509.digest(digest).decode('utf-8')
+    return details
+
+
+def record_certificate(driver, navigation, extracted_table):
+    '''
+    certificate of the page the browser ended on (else the first https hop), as the browser
+    received it: DevTools hands out the DER chain of an origin it has connected to
+    '''
     try:
-        mapped = {b'CN': b'Common Name', b'OU': b'Organizational Unit', b'O': b'Organization', b'L': b'Locality', b'ST': b'State Or Province Name', b'C': b'Country Name'}
-        import OpenSSL.crypto
-        connection = getattr(response.raw, 'connection', None)
-        sock = getattr(connection, 'sock', None)
-        if sock is None or not hasattr(sock, 'getpeercert'):
-            print("[SandBox] get_cert: no certificate captured")
+        hops = [hop for hop in (navigation or {}).get('hops', []) if hop['url'].startswith('https://')]
+        if not hops:
             return
-        der = sock.getpeercert(binary_form=True)
-        if not der:
+        hop = hops[-1] if hops[-1]['security'] else hops[0]
+        parts = urlparse(hop['url'])
+        origin = 'https://' + parts.netloc
+        chain = driver.execute_cdp_cmd('Network.getCertificate', {'origin': origin}).get('tableNames') or []
+        if chain:
+            extracted_table.insert({'Certificate': describe_certificate(b64decode(chain[0]))})
+        elif hop['security']:
+            details = hop['security']
+            extracted_table.insert({'Certificate': {
+                'Subjects': [{'Common Name': details.get('subjectName', '')}],
+                'Issuer': [{'Common Name': details.get('issuer', '')}],
+                'Valid From': details.get('validFrom'), 'Valid Until': details.get('validTo'),
+                'Subject Alternative Names': details.get('sanList', []),
+                'Protocol': details.get('protocol'), 'Cipher': details.get('cipher')}})
+        else:
             return
-        X509 = OpenSSL.crypto.load_certificate(OpenSSL.crypto.FILETYPE_ASN1, der)
-        List_ = {}
-        List_['Subjects'] = []
-        for subject in X509.get_subject().get_components():
-            try:
-                List_['Subjects'].append({mapped[subject[0]].decode('utf-8'): subject[1].decode('utf-8')})
-            except BaseException:
-                pass
-        List_['Subject Hash'] = X509.get_subject().hash()
-        List_['Issuer'] = []
-        for issuer in X509.get_issuer().get_components():
-            try:
-                List_['Issuer'].append({mapped[issuer[0]].decode('utf-8'): issuer[1].decode('utf-8')})
-            except BaseException:
-                pass
-        List_['Issuer Hash'] = X509.get_issuer().hash()
-        List_['Extensions'] = []
-        for extension in X509.to_cryptography().extensions:
-            name = extension.oid._name or extension.oid.dotted_string
-            List_['Extensions'].append({name: str(extension.value)})
-        List_['Expired'] = X509.has_expired()
-        List_['Valid From'] = X509.get_notBefore().decode('utf-8')
-        List_['Valid Until'] = X509.get_notAfter().decode('utf-8')
-        List_['Signature Algorithm'] = X509.get_signature_algorithm().decode('utf-8')
-        List_['Serial Number'] = X509.get_serial_number()
-        List_['MD5 Digest'] = X509.digest('md5').decode('utf-8')
-        List_['SHA1 Digest'] = X509.digest('sha1').decode('utf-8')
-        List_['SHA224 Digest'] = X509.digest('sha224').decode('utf-8')
-        List_['SHA256 Digest'] = X509.digest('sha256').decode('utf-8')
-        List_['SHA384 Digest'] = X509.digest('sha384').decode('utf-8')
-        List_['SHA512 Digest'] = X509.digest('sha512').decode('utf-8')
-        extracted_table.insert({'Certificate': List_})
         print("[SandBox] extracted certificate")
-    except BaseException:
-        print("[SandBox] get_cert failed")
+    except BaseException as error:
+        print("[SandBox] get_cert failed: {}".format(str(error)[:200]))
 
 
-def get_all_links(html, extracted_table):
+def get_all_links(soup, extracted_table):
     try:
-        temp_table = []
+        seen = set()
         parsed_table = []
-        for a_tag in BeautifulSoup(html, 'html.parser').findAll("a"):
-            try:
-                temp_link = "{} > {}".format(a_tag['href'], a_tag.text)
-                if temp_link not in temp_table:
-                    temp_table.append(temp_link)
-                    parsed_table.append({"link": a_tag['href'], "text": a_tag.text})
-            except BaseException:
-                pass
+        for a_tag in soup.find_all("a", href=True):
+            entry = (a_tag['href'], a_tag.text)
+            if entry not in seen:
+                seen.add(entry)
+                parsed_table.append({"link": a_tag['href'], "text": a_tag.text})
         if len(parsed_table) > 0:
             extracted_table.insert({"extracted_links": parsed_table})
             print("[SandBox] extracted links")
@@ -276,23 +260,20 @@ def get_all_links(html, extracted_table):
         print("[SandBox] get_all_links failed")
 
 
-def get_all_scripts(html, extracted_table):
+def get_all_scripts(soup, extracted_table):
     try:
-        temp_table = []
+        seen = set()
         parsed_table = []
-        for script in BeautifulSoup(html, 'html.parser').findAll("script"):
-            temp_link = "{}".format(script)
-            if temp_link not in temp_table:
-                temp_table.append(temp_link)
-                try:
-                    parsed_table.append({"script": str(script)})
-                except BaseException:
-                    pass
+        for script in soup.find_all("script"):
+            text = str(script)
+            if text not in seen:
+                seen.add(text)
+                parsed_table.append({"script": text})
         if len(parsed_table) > 0:
             extracted_table.insert({"extracted_scripts": parsed_table})
             print("[SandBox] extracted scripts")
     except BaseException:
-        print("[SandBox] get_all_links failed")
+        print("[SandBox] get_all_scripts failed")
 
 
 def make_ai_screenshot_jpeg(png_bytes, max_size=(1280, 800), quality=82):
@@ -327,16 +308,10 @@ def extract_phishing_heuristics(driver, parsed, extracted_table):
     Extract high-signal security heuristics for AI triage (Gemma) and playbooks
     '''
     try:
-        current_url = driver.current_url or parsed.get('buffer', '')
-        title = driver.title or ''
+        blocked = parsed.get('_blocked_redirect') if parsed.get('no_redirect') else None
+        current_url = parsed.get('buffer', '') if blocked else (driver.current_url or parsed.get('buffer', ''))
+        title = '' if blocked else (driver.title or '')
         
-        init_parsed = urlparse(parsed.get('buffer', ''))
-        curr_parsed = urlparse(current_url)
-        initial_domain = init_parsed.netloc.split(':')[0]
-        final_domain = curr_parsed.netloc.split(':')[0]
-        redirected = (initial_domain.lower() != final_domain.lower()) or (parsed.get('buffer', '') != current_url)
-        is_punycode = 'xn--' in final_domain.lower()
-
         dom_probe_js = """
         try {
             var forms = [];
@@ -365,75 +340,16 @@ def extract_phishing_heuristics(driver, parsed, extracted_table):
         """
         dom_data = driver.execute_script(dom_probe_js) or {}
 
-        COMMON_PHISHING_BRANDS = {
-            'Microsoft': ['microsoft.com', 'live.com', 'office.com', 'office365.com', 'microsoftonline.com', 'sharepoint.com', 'azure.com', 'msn.com', 'windows.com', 'outlook.com'],
-            'Google': ['google.com', 'google.it', 'gmail.com', 'youtube.com'],
-            'Apple': ['apple.com', 'icloud.com'],
-            'PayPal': ['paypal.com', 'paypal.me'],
-            'Amazon': ['amazon.com', 'amazon.it'],
-            'Netflix': ['netflix.com'],
-            'DHL': ['dhl.com', 'dhl.it', 'dhl-express.com'],
-            'FedEx': ['fedex.com'],
-            'UPS': ['ups.com'],
-            'Poste Italiane': ['poste.it', 'postepay.it'],
-            'Intesa Sanpaolo': ['intesasanpaolo.com'],
-            'UniCredit': ['unicredit.it'],
-            'DocuSign': ['docusign.com', 'docusign.net'],
-            'Meta': ['facebook.com', 'meta.com', 'instagram.com'],
-            'Adobe': ['adobe.com']
-        }
-
-        detected_brands = []
-        brand_mismatch = False
-        text_to_check = (title + " " + dom_data.get('body_sample', '')).lower()
-        
-        for brand_name, valid_domains in COMMON_PHISHING_BRANDS.items():
-            if brand_name.lower() in text_to_check:
-                detected_brands.append(brand_name)
-                is_legit = any(final_domain.lower() == vd or final_domain.lower().endswith('.' + vd) for vd in valid_domains)
-                if not is_legit:
-                    brand_mismatch = True
-
-        indicators = []
-        if dom_data.get('has_password'):
-            indicators.append('credential_input_present')
-        if dom_data.get('has_credit_card'):
-            indicators.append('credit_card_input_present')
-        if brand_mismatch:
-            indicators.append('brand_domain_mismatch')
-        if is_punycode:
-            indicators.append('punycode_homograph_domain')
-        if redirected:
-            indicators.append('cross_domain_redirect')
-        
-        form_actions = [f.get('action') for f in dom_data.get('forms', []) if f.get('action')]
-        for fa in form_actions:
-            if fa.startswith('http://') or fa.startswith('https://'):
-                act_domain = urlparse(fa).netloc.split(':')[0]
-                if act_domain.lower() != final_domain.lower() and act_domain:
-                    indicators.append('cross_domain_form_submission')
-                    break
-
-        if 'windows + r' in text_to_check or 'powershell' in text_to_check:
-            indicators.append('clickfix_powershell_lure')
-
-        heuristics = {
-            'submitted_url': parsed.get('buffer', ''),
-            'final_url': current_url,
-            'initial_domain': initial_domain,
-            'final_domain': final_domain,
-            'redirected': redirected,
-            'is_punycode': is_punycode,
-            'page_title': title,
-            'has_password_field': dom_data.get('has_password', False),
-            'password_field_count': dom_data.get('password_count', 0),
-            'has_credential_inputs': dom_data.get('has_credentials', False),
-            'has_credit_card_inputs': dom_data.get('has_credit_card', False),
-            'form_actions': form_actions,
-            'detected_brands': detected_brands,
-            'brand_domain_mismatch': brand_mismatch,
-            'threat_indicators': indicators
-        }
+        heuristics = assess(parsed.get('buffer', ''), current_url, title, dom_data)
+        indicators = heuristics['threat_indicators']
+        if blocked:
+            indicators.append('http_redirect_not_followed')
+        if parsed.get('_client_redirect'):
+            indicators.append('client_redirect_not_followed')
+        if blocked:
+            heuristics['blocked_redirect'] = blocked
+        if parsed.get('_client_redirect'):
+            heuristics['client_redirect'] = parsed['_client_redirect']
         extracted_table.insert({'ai_heuristics': heuristics})
         print(f"[SandBox] Extracted AI heuristics (indicators: {indicators})", flush=True)
         return heuristics
@@ -478,7 +394,7 @@ def got_document_response(performance_logs):
     return False
 
 
-def record_page_load(driver, extracted_table, performance_logs):
+def record_page_load(driver, extracted_table, performance_logs, loaded_anyway=False):
     '''
     did the page load? On a load timeout Chrome stays on data:, but on a network error it
     shows its own error page, which WebDriver may report under the target URL, so the
@@ -489,7 +405,8 @@ def record_page_load(driver, extracted_table, performance_logs):
     except Exception:
         url = ''
     left_start_page = bool(url) and not url.startswith(('data:', 'about:blank', 'chrome-error:'))
-    loaded = left_start_page and got_document_response(performance_logs)
+    # a redirect deliberately not followed is an answer from the site, not a failure
+    loaded = loaded_anyway or (left_start_page and got_document_response(performance_logs))
     found = extracted_table.search(lambda row: 'reachability' in row)
     if found:
         record = dict(found[0]['reachability'], page_loaded=loaded)
@@ -623,6 +540,83 @@ def dismiss_cookie_banners(driver, settle=0.6):
         print("[SandBox] dismiss_cookie_banners failed")
 
 
+SCREEN = (1280, 720)
+
+
+def drain_log(driver, events):
+    '''
+    append the DevTools events collected since the last call (reading the log empties it)
+    '''
+    try:
+        events.extend(driver.get_log('performance'))
+    except Exception:
+        pass
+    return events
+
+
+def browser_profile(parsed):
+    '''
+    the identity to present (see profiles.py), computed before the browser starts: the
+    engine version comes from the binary
+    '''
+    from subprocess import run
+    try:
+        version = run(['/usr/bin/google-chrome', '--version'], capture_output=True, text=True,
+                      timeout=10).stdout.split()[1]
+    except Exception:
+        version = '0'
+    parsed['_browser_version'] = version
+    locale = parsed.get('browser_locale') or {}
+    return resolve_profile(parsed.get('useragent'), version, None, locale.get('language') or 'en-US')
+
+
+def apply_profile(driver, parsed, profile):
+    '''
+    give the page the profile's User Agent, Client Hints and navigator.platform, and return
+    the main frame id (of the blank start page, which the navigation then reuses)
+    '''
+    frame_id = None
+    try:
+        driver.get('about:blank')
+        frame_id = driver.execute_cdp_cmd('Page.getFrameTree', {})['frameTree']['frame']['id']
+        if profile['user_agent_override']:
+            driver.execute_cdp_cmd('Emulation.setUserAgentOverride', profile['user_agent_override'])
+            if profile['script']:
+                driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {'source': profile['script']})
+            print("[SandBox] Browser profile: {}".format(parsed.get('useragent')), flush=True)
+    except Exception as error:
+        print("[SandBox] browser profile not applied: {}".format(error), flush=True)
+    return frame_id
+
+
+def navigate(driver, parsed, guard, frame_id, events):
+    '''
+    open the target in the browser, falling back from an assumed https:// to http:// when
+    the site does not answer over TLS (never on a timeout: "slow" is not "no https")
+    '''
+    try:
+        driver.get(parsed["buffer"])
+    except BaseException:
+        pass
+    navigation = main_document(drain_log(driver, events), frame_id)
+    if not answered(navigation) and not (guard is not None and guard.blocked) \
+            and parsed.get('scheme_fallback') and parsed['buffer'].startswith('https://') \
+            and describe_net_error(navigation and navigation.get('error'))[0] != 'timeout':
+        fallback = 'http://' + parsed['buffer'][len('https://'):]
+        print("[SandBox] https failed ({}), falling back to http".format(navigation and navigation.get('error')))
+        if guard is not None:
+            guard.restart_navigation()
+        try:
+            driver.get(fallback)
+        except BaseException:
+            pass
+        retry = drain_log(driver, [])
+        events.extend(retry)
+        navigation = main_document(retry, frame_id)
+        parsed['buffer'] = fallback
+    return navigation
+
+
 def chrome_driver(parsed, analyzer_db):
     '''
     init webdriver and submit parsed options
@@ -723,24 +717,33 @@ def chrome_driver(parsed, analyzer_db):
     screenshot_table = analyzer_db.table('screenshot_table')
     network_table = analyzer_db.table('network_table')
     get_dns(parsed, extracted_table)
-    get_headers(parsed, extracted_table)
+    profile = browser_profile(parsed)
+    locale = parsed.get('browser_locale') or {}
+    language = locale.get('language') or 'en-US'
+    # the browser's clock and languages match where its traffic leaves (its own environment:
+    # the sandbox's timestamps stay as they are)
+    browser_env = dict(os.environ, TZ=locale.get('timezone') or 'UTC', LANGUAGE=language.replace('-', '_'))
     chrome_options = ChromeOptions()
     # Return control at DOMContentLoaded rather than waiting for every image,
     # font and tracker to finish — big speedup on heavy pages, screenshot still
     # captures the rendered document.
     chrome_options.page_load_strategy = 'eager'
-    if parsed.get('interactive'):
-        chrome_options.add_argument('--window-size=1280,720')
-        chrome_options.add_argument('--window-position=0,0')
-        chrome_options.add_argument('--start-maximized')
-        chrome_options.add_argument('--disable-infobars')
-        chrome_options.add_argument('--disable-dev-shm-usage')
-        chrome_options.add_argument('--no-first-run')
-        chrome_options.add_argument('--no-default-browser-check')
-    else:
-        chrome_options.add_argument('--headless')
+    # A real (not headless) browser on the virtual 1280x720 display, in every mode: the
+    # window fills the screen, as a maximised browser does, and headless traces are gone.
+    for argument in ('--window-size={},{}'.format(*SCREEN), '--window-position=0,0', '--start-maximized',
+                     '--disable-dev-shm-usage', '--no-first-run', '--no-default-browser-check',
+                     '--lang=' + language,
+                     # the "unsupported command-line flag: --no-sandbox" bar would cover the page
+                     '--test-type',
+                     # no GPU on the virtual display: software WebGL, as headless had (a browser
+                     # without WebGL at all is a bot signal of its own)
+                     '--use-angle=swiftshader', '--enable-unsafe-swiftshader'):
+        chrome_options.add_argument(argument)
     chrome_options.add_argument('--no-sandbox')
-    chrome_options.add_argument('--user-agent={}'.format(parsed['useragent_mapped']))
+    override = profile['user_agent_override']
+    if override:
+        # also covers workers; the page itself gets the full override (Client Hints) below
+        chrome_options.add_argument('--user-agent={}'.format(override['userAgent']))
     if parsed.get('use_proxy') and parsed.get('proxy'):
         chrome_options.add_argument('--proxy-server=%s' % parsed['proxy'])
     # Always deny permission prompts (notifications, geolocation, camera/mic) so
@@ -755,15 +758,14 @@ def chrome_driver(parsed, analyzer_db):
         'profile.default_content_setting_values.geolocation': 2,
         'profile.default_content_setting_values.media_stream_mic': 2,
         'profile.default_content_setting_values.media_stream_camera': 2,
+        'intl.accept_languages': profile['accept_language'],
     })
     chrome_options.binary_location = "/usr/bin/google-chrome"
     chrome_options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
-    service = Service(executable_path="/usr/bin/chromedriver")
+    service = Service(executable_path=patch_chromedriver(), env=browser_env)
     chromebrowser = webdriver.Chrome(options=chrome_options, service=service)
-    if parsed.get('interactive'):
-        chromebrowser.set_window_size(1280, 720)
-    else:
-        chromebrowser.set_window_size(1440, 900)
+    chromebrowser.set_window_size(*SCREEN)
+    frame_id = apply_profile(chromebrowser, parsed, profile)
     # Bind the interactive control socket BEFORE the (potentially long) page
     # analysis so the file exists immediately. The backend only waits for the
     # socket to appear within analyzer_timeout; binding late (after page load +
@@ -783,24 +785,34 @@ def chrome_driver(parsed, analyzer_db):
         chromebrowser.set_page_load_timeout(int(parsed["url_timeout"]))
     except BaseException:
         pass
-    if parsed["no_redirect"]:
+    guard = None
+    if parsed.get("no_redirect"):
         chromebrowser.implicitly_wait(0.1)
         try:
-            chromebrowser.get(parsed["buffer"])
-        except BaseException:
-            pass
+            guard = RedirectGuard(chromebrowser, frame_id).start()
+        except Exception as error:
+            print("[SandBox] no-redirect could not be enforced: {}".format(error), flush=True)
+            parsed['_no_redirect_unenforced'] = True
     else:
         chromebrowser.implicitly_wait(int(parsed["url_timeout"]))
-        try:
-            chromebrowser.get(parsed["buffer"])
-        except BaseException:
-            pass
+    performance_logs = []
+    navigation = navigate(chromebrowser, parsed, guard, frame_id, performance_logs)
+    blocked = guard is not None and guard.blocked is not None
+    if answered(navigation) and not blocked:
+        simulate_presence(chromebrowser, *SCREEN)
     if parsed.get('block_cookies'):
         dismiss_cookie_banners(chromebrowser, settle=0 if parsed.get('interactive') else 0.6)
-    performance_logs = chromebrowser.get_log('performance')
-    record_page_load(chromebrowser, extracted_table, performance_logs)
-    get_all_links(chromebrowser.page_source, extracted_table)
-    get_all_scripts(chromebrowser.page_source, extracted_table)
+    drain_log(chromebrowser, performance_logs)
+    record_navigation(parsed, extracted_table, navigation, guard)
+    record_certificate(chromebrowser, navigation, extracted_table)
+    record_page_load(chromebrowser, extracted_table, performance_logs, loaded_anyway=blocked)
+    # one DOM snapshot and one parse serve both extractions
+    try:
+        soup = BeautifulSoup(chromebrowser.page_source, 'html.parser')
+    except BaseException:
+        soup = BeautifulSoup('', 'html.parser')
+    get_all_links(soup, extracted_table)
+    get_all_scripts(soup, extracted_table)
     extract_phishing_heuristics(chromebrowser, parsed, extracted_table)
     should_take_normal = parsed.get('take_screenshot', False) or (parsed.get('take_screenshot') is None and parsed.get('take_full_screenshot'))
     should_take_full = parsed.get('take_full_screenshot', False)
@@ -816,8 +828,13 @@ def chrome_driver(parsed, analyzer_db):
         # build a COMPLETE report before we hand off to the interactive loop.
         # The control socket is bound early (for connection reliability), so it
         # cannot double as the "analysis done" signal any more.
+        if guard is not None:
+            guard.stop()  # the analyst navigates freely in the live session
+            guard = None
         signal_analysis_done(parsed)
         serve_interactive(interactive_server, chromebrowser, parsed, analyzer_db)
+    if guard is not None:
+        guard.stop()
     chromebrowser.quit()
 
     if ffmpeg_proc is not None:
@@ -923,6 +940,10 @@ def serve_interactive(server, driver, parsed, analyzer_db):
     socket_path = os.path.join(parsed['locations']['box_output'], parsed['task'], "control.sock")
     # idle timeout for the interactive session, chosen by the user (default 5 min)
     idle_timeout = float(parsed.get('interactive_timeout', 300) or 300)
+    # absolute lifetime: activity on the socket keeps a session from idling out, never alive
+    # beyond this (it bounds what one user can hold, whatever they send)
+    lifetime = float(parsed.get('interactive_max_lifetime', 1800) or 1800)
+    hard_deadline = time.time() + max(lifetime, 60.0)
     server.settimeout(idle_timeout)
 
     print(f"[SandBox] Interactive Unix socket server accepting connections (idle timeout {int(idle_timeout)}s)", flush=True)
@@ -934,22 +955,33 @@ def serve_interactive(server, driver, parsed, analyzer_db):
             if time.time() - last_interaction_time > idle_timeout:
                 print("[SandBox] Interactive session timed out.", flush=True)
                 break
+            if time.time() >= hard_deadline:
+                print("[SandBox] Interactive session reached its maximum lifetime.", flush=True)
+                break
 
-            server.settimeout(max(1.0, idle_timeout - (time.time() - last_interaction_time)))
+            server.settimeout(max(1.0, min(idle_timeout - (time.time() - last_interaction_time),
+                                           hard_deadline - time.time())))
             try:
                 conn, addr = server.accept()
             except socket.timeout:
                 continue
                 
             conn.settimeout(10.0)
-            data = conn.recv(4096)
+            try:
+                data = conn.recv(4096)
+            except OSError:
+                data = b''
             if not data:
                 conn.close()
                 continue
-                
+
             try:
                 req = json.loads(data.decode('utf-8'))
+                if not isinstance(req, dict):
+                    raise ValueError('Expected a JSON object')
                 action = req.get('action')
+                if action not in ('click', 'scroll', 'close', 'screenshot'):
+                    raise ValueError('Unknown action')
                 print(f"[SandBox] Received action: {action}", flush=True)
                 
                 if action == 'click':
@@ -1008,9 +1040,15 @@ def serve_interactive(server, driver, parsed, analyzer_db):
                     conn.close()
                     break
                     
+                last_interaction_time = time.time()
+                if action != 'screenshot' and not req.get('screenshot'):
+                    # clicks and scrolls are seen live over VNC: no PNG round trip per action
+                    conn.sendall(json.dumps({"status": "ok"}).encode('utf-8'))
+                    continue
+
                 screenshot = driver.get_screenshot_as_png()
                 screenshot_table.truncate()
-                
+
                 take_full = parsed.get('take_full_screenshot', False)
                 full_img_base64 = None
                 
@@ -1037,7 +1075,6 @@ def serve_interactive(server, driver, parsed, analyzer_db):
                     response["full_screenshot"] = full_img_base64
                     
                 conn.sendall(json.dumps(response).encode('utf-8'))
-                last_interaction_time = time.time()
                 
             except Exception as ex:
                 print(f"[SandBox] Error processing request: {ex}", flush=True)

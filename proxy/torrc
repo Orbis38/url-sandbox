@@ -1,7 +1,10 @@
-SocksPort 0.0.0.0:9050
-TransPort 0.0.0.0:9040
-DNSPort 0.0.0.0:53
-ControlPort 0.0.0.0:9051
-HashedControlPassword 16:3132333435363738606270179509BA4364E8C9AC72C315F0317EA7F98A
+# SOCKS only. Streams are isolated per client address (each sandbox container) and per
+# SOCKS credentials (each analysis, for Requests), so analyses never share circuits and no
+# sandbox needs Tor's ControlPort.
+SocksPort 0.0.0.0:9050 IsolateClientAddr IsolateSOCKSAuth
+# Control interface for the container healthcheck only: loopback, cookie authentication.
+ControlPort 127.0.0.1:9051
+CookieAuthentication 1
+CookieAuthFile /var/lib/tor/control_auth_cookie
 User tor
 DataDirectory /var/lib/tor
